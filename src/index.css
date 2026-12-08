@@ -2,40 +2,53 @@
 
 :root {
   color-scheme: light dark;
+  --pb-target-size: 28px;
 
-  --pb-bg-app-light: #f8fafc;
-  --pb-bg-app-dark: #090d16;
+  /* Neutral light palette (no blue-tinted slate) */
+  --pb-bg-app-light: #f5f5f7;
   --pb-bg-surface-light: #ffffff;
-  --pb-bg-surface-dark: #0f172a;
-  --pb-bg-muted-light: #f1f5f9;
-  --pb-bg-muted-dark: #162033;
-  --pb-bg-hover-light: #eef2f6;
-  --pb-bg-hover-dark: #1e293b;
-  --pb-bg-selected-light: #e0f2fe;
-  --pb-bg-selected-dark: #0c2d48;
+  --pb-bg-muted-light: #efeff2;
+  --pb-bg-hover-light: #e9e9ee;
+  --pb-bg-selected-light: #edf2f9;
 
-  --pb-border-light: #e2e8f0;
-  --pb-border-dark: #1e293b;
-  --pb-text-primary-light: #0f172a;
-  --pb-text-primary-dark: #f1f5f9;
-  --pb-text-secondary-light: #475569;
-  --pb-text-secondary-dark: #94a3b8;
-  --pb-text-muted-light: #64748b;
-  --pb-text-muted-dark: #64748b;
+  --pb-border-light: #e4e4e7;
+  --pb-border-strong-light: #c8c8cf;
+  --pb-text-primary-light: #111113;
+  --pb-text-secondary-light: #4a4a52;
+  --pb-text-muted-light: #63636e;
 
-  --pb-accent-light: #0284c7;
-  --pb-accent-dark: #38bdf8;
-  --pb-emerald-bg-light: #ecfdf5;
-  --pb-emerald-bg-dark: #052e22;
-  --pb-emerald-border-light: #a7f3d0;
-  --pb-emerald-border-dark: #065f46;
-  --pb-emerald-text-light: #047857;
-  --pb-emerald-text-dark: #34d399;
+  --pb-accent-light: #1d4ed8;
+  --pb-accent-ink-light: #1e40af;
+  --pb-danger-light: #be123c;
+  --pb-warn-bg-light: #fdf8eb;
+  --pb-warn-border-light: #e6d19a;
+  --pb-warn-text-light: #7c4a03;
 
-  --pb-scrollbar-track-light: #f1f5f9;
-  --pb-scrollbar-track-dark: #0f172a;
-  --pb-scrollbar-thumb-light: #cbd5e1;
-  --pb-scrollbar-thumb-dark: #334155;
+  --pb-scrollbar-track-light: #f5f5f7;
+  --pb-scrollbar-thumb-light: #d1d1d6;
+
+  /* Neutral obsidian dark palette */
+  --pb-bg-app-dark: #0e0e10;
+  --pb-bg-surface-dark: #141416;
+  --pb-bg-muted-dark: #1c1c1f;
+  --pb-bg-hover-dark: #242428;
+  --pb-bg-selected-dark: #1c2432;
+
+  --pb-border-dark: #26262a;
+  --pb-border-strong-dark: #45454d;
+  --pb-text-primary-dark: #f4f4f5;
+  --pb-text-secondary-dark: #a6a6b0;
+  --pb-text-muted-dark: #8c8c96;
+
+  --pb-accent-dark: #60a5fa;
+  --pb-accent-ink-dark: #93c5fd;
+  --pb-danger-dark: #fb7185;
+  --pb-warn-bg-dark: #221c10;
+  --pb-warn-border-dark: #4b3c1b;
+  --pb-warn-text-dark: #f2cf83;
+
+  --pb-scrollbar-track-dark: #141416;
+  --pb-scrollbar-thumb-dark: #323238;
 
   --pb-bg-app: var(--pb-bg-app-light);
   --pb-bg-surface: var(--pb-bg-surface-light);
@@ -43,13 +56,16 @@
   --pb-bg-hover: var(--pb-bg-hover-light);
   --pb-bg-selected: var(--pb-bg-selected-light);
   --pb-border: var(--pb-border-light);
+  --pb-border-strong: var(--pb-border-strong-light);
   --pb-text-primary: var(--pb-text-primary-light);
   --pb-text-secondary: var(--pb-text-secondary-light);
   --pb-text-muted: var(--pb-text-muted-light);
   --pb-accent: var(--pb-accent-light);
-  --pb-emerald-bg: var(--pb-emerald-bg-light);
-  --pb-emerald-border: var(--pb-emerald-border-light);
-  --pb-emerald-text: var(--pb-emerald-text-light);
+  --pb-accent-ink: var(--pb-accent-ink-light);
+  --pb-danger: var(--pb-danger-light);
+  --pb-warn-bg: var(--pb-warn-bg-light);
+  --pb-warn-border: var(--pb-warn-border-light);
+  --pb-warn-text: var(--pb-warn-text-light);
   --pb-scrollbar-track: var(--pb-scrollbar-track-light);
   --pb-scrollbar-thumb: var(--pb-scrollbar-thumb-light);
 
@@ -60,13 +76,16 @@
     --pb-bg-hover: var(--pb-bg-hover-dark);
     --pb-bg-selected: var(--pb-bg-selected-dark);
     --pb-border: var(--pb-border-dark);
+    --pb-border-strong: var(--pb-border-strong-dark);
     --pb-text-primary: var(--pb-text-primary-dark);
     --pb-text-secondary: var(--pb-text-secondary-dark);
     --pb-text-muted: var(--pb-text-muted-dark);
     --pb-accent: var(--pb-accent-dark);
-    --pb-emerald-bg: var(--pb-emerald-bg-dark);
-    --pb-emerald-border: var(--pb-emerald-border-dark);
-    --pb-emerald-text: var(--pb-emerald-text-dark);
+    --pb-accent-ink: var(--pb-accent-ink-dark);
+    --pb-danger: var(--pb-danger-dark);
+    --pb-warn-bg: var(--pb-warn-bg-dark);
+    --pb-warn-border: var(--pb-warn-border-dark);
+    --pb-warn-text: var(--pb-warn-text-dark);
     --pb-scrollbar-track: var(--pb-scrollbar-track-dark);
     --pb-scrollbar-thumb: var(--pb-scrollbar-thumb-dark);
   }
@@ -78,13 +97,16 @@
     --pb-bg-hover: light-dark(var(--pb-bg-hover-light), var(--pb-bg-hover-dark));
     --pb-bg-selected: light-dark(var(--pb-bg-selected-light), var(--pb-bg-selected-dark));
     --pb-border: light-dark(var(--pb-border-light), var(--pb-border-dark));
+    --pb-border-strong: light-dark(var(--pb-border-strong-light), var(--pb-border-strong-dark));
     --pb-text-primary: light-dark(var(--pb-text-primary-light), var(--pb-text-primary-dark));
     --pb-text-secondary: light-dark(var(--pb-text-secondary-light), var(--pb-text-secondary-dark));
     --pb-text-muted: light-dark(var(--pb-text-muted-light), var(--pb-text-muted-dark));
     --pb-accent: light-dark(var(--pb-accent-light), var(--pb-accent-dark));
-    --pb-emerald-bg: light-dark(var(--pb-emerald-bg-light), var(--pb-emerald-bg-dark));
-    --pb-emerald-border: light-dark(var(--pb-emerald-border-light), var(--pb-emerald-border-dark));
-    --pb-emerald-text: light-dark(var(--pb-emerald-text-light), var(--pb-emerald-text-dark));
+    --pb-accent-ink: light-dark(var(--pb-accent-ink-light), var(--pb-accent-ink-dark));
+    --pb-danger: light-dark(var(--pb-danger-light), var(--pb-danger-dark));
+    --pb-warn-bg: light-dark(var(--pb-warn-bg-light), var(--pb-warn-bg-dark));
+    --pb-warn-border: light-dark(var(--pb-warn-border-light), var(--pb-warn-border-dark));
+    --pb-warn-text: light-dark(var(--pb-warn-text-light), var(--pb-warn-text-dark));
     --pb-scrollbar-track: light-dark(var(--pb-scrollbar-track-light), var(--pb-scrollbar-track-dark));
     --pb-scrollbar-thumb: light-dark(var(--pb-scrollbar-thumb-light), var(--pb-scrollbar-thumb-dark));
   }
@@ -101,20 +123,81 @@
   scrollbar-color: var(--pb-scrollbar-thumb) var(--pb-scrollbar-track);
 }
 
+@media (pointer: coarse) {
+  :root {
+    --pb-target-size: 44px;
+  }
+}
+
+@media (forced-colors: active) {
+  :root {
+    --pb-bg-app: Canvas;
+    --pb-bg-surface: Canvas;
+    --pb-bg-muted: Canvas;
+    --pb-bg-hover: Canvas;
+    --pb-bg-selected: Highlight;
+    --pb-border: CanvasText;
+    --pb-border-strong: CanvasText;
+    --pb-text-primary: CanvasText;
+    --pb-text-secondary: CanvasText;
+    --pb-text-muted: GrayText;
+    --pb-accent: Highlight;
+    --pb-accent-ink: LinkText;
+  }
+}
+
 html,
 body,
 #root {
   height: 100%;
+  height: 100dvh;
   margin: 0;
   padding: 0;
   background-color: var(--pb-bg-app);
   color: var(--pb-text-primary);
   font-family: 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  line-height: 1.5;
+  overflow-wrap: break-word;
   -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+p,
+li {
+  text-wrap: pretty;
+}
+
+:where(a, code) {
+  overflow-wrap: anywhere;
 }
 
 .font-mono-code {
   font-family: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Touch-safe interactive control sizing (28px desktop, 44px on coarse touch pointers) */
+.pb-control {
+  min-block-size: var(--pb-target-size);
+  min-inline-size: var(--pb-target-size);
+}
+
+.pb-hover:hover {
+  background-color: var(--pb-bg-hover);
+}
+
+.pb-safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
+  padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
+}
+
+.pb-safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 /* Isolate sibling workspace panes so high-frequency scrolling/filtering does not trigger cross-pane reflow */
@@ -124,9 +207,34 @@ body,
 
 .code-surface-dark {
   color-scheme: only dark;
-  background-color: #0b1120;
-  color: #e2e8f0;
-  accent-color: #38bdf8;
+  background-color: #111113;
+  color: #e4e4e7;
+  accent-color: #60a5fa;
+}
+
+/* Native <dialog> modal styling & scroll containment */
+dialog.pb-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--pb-border-strong);
+  border-radius: 0.75rem;
+  background-color: var(--pb-bg-surface);
+  color: var(--pb-text-primary);
+  max-width: min(34rem, calc(100vw - 2rem));
+  width: 100%;
+  max-height: calc(100dvh - 2rem);
+  overflow: auto;
+  box-shadow: 0 20px 50px rgb(0 0 0 / 0.28);
+}
+
+dialog.pb-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.pb-dialog::backdrop {
+  background: rgb(0 0 0 / 0.45);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .visually-hidden {

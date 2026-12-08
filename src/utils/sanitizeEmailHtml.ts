@@ -274,8 +274,8 @@ export function sanitizeEmailHtml(
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
       font-size: 14px;
       line-height: 1.58;
-      color: ${isDark ? '#e2e8f0' : '#0f172a'};
-      background-color: ${isDark ? '#0f172a' : '#ffffff'};
+      color: ${isDark ? '#e4e4e7' : '#111113'};
+      background-color: ${isDark ? '#141416' : '#ffffff'};
       word-break: break-word;
       overflow-wrap: anywhere;
     }
@@ -291,12 +291,12 @@ export function sanitizeEmailHtml(
       height: 22px;
       padding: 4px;
       border-radius: 6px;
-      border: 1px dashed ${isDark ? '#475569' : '#cbd5e1'};
-      background: ${isDark ? '#1e293b' : '#f8fafc'};
+      border: 1px dashed ${isDark ? '#3f3f46' : '#d4d4d8'};
+      background: ${isDark ? '#1c1c1f' : '#f5f5f7'};
       vertical-align: middle;
     }
     a {
-      color: ${isDark ? '#38bdf8' : '#0284c7'};
+      color: ${isDark ? '#60a5fa' : '#1d4ed8'};
     }
     table {
       max-width: 100% !important;
@@ -309,8 +309,8 @@ export function sanitizeEmailHtml(
     blockquote {
       margin: 12px 0;
       padding: 4px 0 4px 12px;
-      border-left: 3px solid ${isDark ? '#334155' : '#cbd5e1'};
-      color: ${isDark ? '#94a3b8' : '#475569'};
+      border-left: 2px solid ${isDark ? '#3f3f46' : '#d4d4d8'};
+      color: ${isDark ? '#a1a1aa' : '#52525b'};
     }
     @media print {
       html, body {

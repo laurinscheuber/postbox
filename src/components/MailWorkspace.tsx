@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { FolderTree } from './FolderTree';
 import { MessageList, type ListScanProgress } from './MessageList';
 import { ReadingPane } from './ReadingPane';
@@ -8,6 +9,8 @@ import type {
   MessageSummary,
   SearchFilter,
 } from '../types/mail';
+
+type MobilePane = 'folders' | 'messages' | 'reading';
 
 interface MailWorkspaceProps {
   folders: FolderNode[];
@@ -66,6 +69,18 @@ export function MailWorkspace({
   registerObjectUrls,
   revokeObjectUrls,
 }: MailWorkspaceProps) {
+  const [mobilePane, setMobilePane] = useState<MobilePane>('messages');
+
+  const handleFolderPick = (folderId: string) => {
+    onSelectFolder(folderId);
+    setMobilePane('messages');
+  };
+
+  const handleMessagePick = (messageId: string) => {
+    onSelectMessage(messageId);
+    setMobilePane('reading');
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {(progressText || warnings.length > 0) && (
@@ -75,7 +90,7 @@ export function MailWorkspace({
               className="border-b px-4 py-1.5 text-xs font-medium"
               style={{
                 borderColor: 'var(--pb-border)',
-                backgroundColor: 'var(--pb-bg-selected)',
+                backgroundColor: 'var(--pb-bg-muted)',
                 color: 'var(--pb-text-primary)',
               }}
             >
@@ -84,14 +99,15 @@ export function MailWorkspace({
           )}
           {warnings.length > 0 && (
             <div
-              className="flex items-center justify-between gap-3 border-b px-4 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+              className="flex items-center justify-between gap-3 border-b px-4 py-1.5 text-xs"
               style={{
-                borderColor: 'var(--pb-border)',
-                backgroundColor: 'rgba(245, 158, 11, 0.1)',
+                borderColor: 'var(--pb-warn-border)',
+                backgroundColor: 'var(--pb-warn-bg)',
+                color: 'var(--pb-warn-text)',
               }}
             >
               <span>{warnings.join(' · ')}</span>
-              <button type="button" onClick={onDismissWarnings} className="underline">
+              <button type="button" onClick={onDismissWarnings} className="font-medium underline">
                 Dismiss
               </button>
             </div>
@@ -99,11 +115,18 @@ export function MailWorkspace({
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 overflow-x-auto">
+      {/*
+        Responsive 3-pane layout:
+        - Mobile (< md): single active pane with back buttons (Folders <-> Messages <-> Reading)
+        - Tablet (md .. < lg): toggleable Folders or side-by-side Messages + Reading
+        - Desktop (lg+): full 3-pane layout simultaneously
+      */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
         <FolderTree
           folders={folders}
           selectedFolderId={selectedFolderId}
-          onSelectFolder={onSelectFolder}
+          onSelectFolder={handleFolderPick}
+          className={mobilePane === 'folders' ? 'flex lg:flex' : 'hidden lg:flex'}
         />
 
         <MessageList
@@ -116,20 +139,31 @@ export function MailWorkspace({
           isLoading={isFolderLoading}
           scanProgress={scanProgress}
           isExportingZip={isExportingZip}
-          onSelectMessage={onSelectMessage}
+          onSelectMessage={handleMessagePick}
           onFilterChange={onFilterChange}
           onToggleSortOrder={onToggleSortOrder}
           onCancelScan={onCancelScan}
           onExportFolderZip={onExportFolderZip}
+          onBackToFolders={() => setMobilePane('folders')}
+          className={
+            mobilePane === 'messages'
+              ? 'flex'
+              : mobilePane === 'reading'
+                ? 'hidden md:flex'
+                : 'hidden lg:flex'
+          }
         />
 
         <ReadingPane
           message={activeDetail}
+          folderName={selectedFolderName}
           isLoading={isMessageLoading}
           theme={theme}
           onExportEml={onExportEml}
           registerObjectUrls={registerObjectUrls}
           revokeObjectUrls={revokeObjectUrls}
+          onBackToMessages={() => setMobilePane('messages')}
+          className={mobilePane === 'reading' ? 'flex' : 'hidden md:flex'}
         />
       </div>
     </div>

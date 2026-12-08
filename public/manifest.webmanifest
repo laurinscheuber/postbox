@@ -1,11 +1,15 @@
 {
-  "name": "Postbox — Local PST, OST, MSG, EML & MBOX Viewer",
+  "id": "/",
+  "name": "Postbox",
   "short_name": "Postbox",
-  "description": "100% local browser-based PST, OST, MSG, EML & MBOX email archive viewer.",
+  "description": "Local, zero-upload viewer for PST, OST, MSG, EML, and MBOX email archives.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#070B14",
-  "theme_color": "#070B14",
+  "display_override": ["standalone", "minimal-ui"],
+  "background_color": "#141416",
+  "theme_color": "#141416",
+  "categories": ["productivity", "utilities"],
   "icons": [
     {
       "src": "/icon-192.png",
@@ -30,6 +34,16 @@
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any"
+    }
+  ],
+  "file_handlers": [
+    {
+      "action": "/",
+      "accept": {
+        "application/vnd.ms-outlook": [".pst", ".ost", ".msg"],
+        "message/rfc822": [".eml"],
+        "application/mbox": [".mbox"]
+      }
     }
   ]
 }

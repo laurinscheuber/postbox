@@ -13,6 +13,7 @@ import type {
   WorkerProgressEvent,
 } from './types/mail';
 import { triggerBlobDownload } from './utils/formatters';
+import { usePwaInstall } from './utils/pwa';
 import { createSampleMboxFile } from './utils/sampleArchive';
 import { sortMessages } from './utils/sortMessages';
 import {
@@ -50,6 +51,7 @@ export default function App() {
   const activeStreamRef = useRef<StreamHandle | null>(null);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectedMessageIdRef = useRef<string | null>(null);
+  const handleFilesSelectedRef = useRef<(files: File[]) => Promise<void>>(async () => {});
 
   if (!workerRef.current) {
     workerRef.current = new MailWorkerClient();
@@ -60,6 +62,7 @@ export default function App() {
   );
   const [systemDark, setSystemDark] = useState<boolean>(() => getSystemDarkMatch());
   const effectiveTheme = resolveEffectiveTheme(colorScheme, systemDark);
+  const { isStandalone, canPromptNatively, platform, promptNativeInstall } = usePwaInstall();
 
   const [archives, setArchives] = useState<LoadedArchiveInfo[]>([]);
   const [folders, setFolders] = useState<FolderNode[]>([]);
@@ -130,6 +133,20 @@ export default function App() {
     };
   }, [revokeAllActiveObjectUrls]);
 
+  // Desktop PWA File Handling API: open .pst/.ost/.msg/.eml/.mbox passed via OS "Open With"
+  useEffect(() => {
+    if (!window.launchQueue) return;
+    window.launchQueue.setConsumer((launchParams) => {
+      const handles = launchParams.files;
+      if (!handles || handles.length === 0) return;
+      void Promise.all(handles.map((h) => h.getFile())).then((files) => {
+        if (files.length > 0) {
+          void handleFilesSelectedRef.current(files);
+        }
+      });
+    });
+  }, []);
+
   const handleColorSchemeChange = (pref: ColorSchemePreference) => {
     setColorScheme(pref);
     applyColorSchemePreference(pref);
@@ -162,7 +179,6 @@ export default function App() {
       const client = workerRef.current;
       if (!client) return;
 
-      // Immediately revoke any Blob URLs belonging to the previous email
       revokeAllActiveObjectUrls();
 
       setSelectedMessageId(messageId);
@@ -306,6 +322,8 @@ export default function App() {
       setProgressText(null);
     }
   };
+
+  handleFilesSelectedRef.current = handleFilesSelected;
 
   const handleLoadSample = () => {
     const sampleFile = createSampleMboxFile();
@@ -475,6 +493,10 @@ export default function App() {
     setProgressText(null);
   };
 
+  const handleTriggerInstall = useCallback(() => {
+    void promptNativeInstall();
+  }, [promptNativeInstall]);
+
   const selectedFolderName = useMemo(
     () => findFolderName(folders, selectedFolderId),
     [folders, selectedFolderId],
@@ -486,9 +508,13 @@ export default function App() {
         archives={archives}
         colorScheme={colorScheme}
         effectiveTheme={effectiveTheme}
+        isStandalone={isStandalone}
+        canPromptInstall={canPromptNatively}
+        pwaPlatform={platform}
         onColorSchemeChange={handleColorSchemeChange}
         onAddFiles={handleFilesSelected}
         onClearSession={handleClearSession}
+        onTriggerInstall={handleTriggerInstall}
       />
 
       {archives.length === 0 ? (

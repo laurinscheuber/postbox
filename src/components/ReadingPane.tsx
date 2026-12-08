@@ -1,9 +1,9 @@
 import JSZip from 'jszip';
 import {
   Archive,
+  ArrowLeft,
   ChevronDown,
   ChevronUp,
-  Code2,
   Download,
   Eye,
   EyeOff,
@@ -33,11 +33,14 @@ type ViewTab = 'html' | 'text' | 'raw';
 
 interface ReadingPaneProps {
   message: MessageDetail | null;
+  folderName: string;
   isLoading: boolean;
   theme: 'light' | 'dark';
   onExportEml: (messageId: string) => void;
   registerObjectUrls: (urls: string[]) => void;
   revokeObjectUrls: (urls: string[]) => void;
+  onBackToMessages?: () => void;
+  className?: string;
 }
 
 function getAttachmentIcon(att: AttachmentItem) {
@@ -63,11 +66,14 @@ function escapeHtml(text: string): string {
 
 export function ReadingPane({
   message,
+  folderName,
   isLoading,
   theme,
   onExportEml,
   registerObjectUrls,
   revokeObjectUrls,
+  onBackToMessages,
+  className = '',
 }: ReadingPaneProps) {
   const [activeTab, setActiveTab] = useState<ViewTab>('html');
   const [showRawHeaders, setShowRawHeaders] = useState(false);
@@ -165,10 +171,16 @@ export function ReadingPane({
 
   if (isLoading) {
     return (
-      <section className="workspace-pane flex flex-1 items-center justify-center">
-        <div className="flex items-center gap-2 text-xs" style={{ color: 'var(--pb-text-muted)' }}>
-          <Loader2 className="h-4 w-4 animate-spin" />
-          <span>Decrypting &amp; sanitizing message locally…</span>
+      <section
+        className={`workspace-pane flex flex-1 items-center justify-center ${className}`}
+        style={{ backgroundColor: 'var(--pb-bg-surface)' }}
+      >
+        <div
+          className="flex items-center gap-2 text-xs"
+          style={{ color: 'var(--pb-text-muted)' }}
+        >
+          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          <span>Loading message…</span>
         </div>
       </section>
     );
@@ -176,21 +188,18 @@ export function ReadingPane({
 
   if (!message) {
     return (
-      <section className="no-print workspace-pane flex flex-1 flex-col items-center justify-center p-8 text-center">
-        <div
-          className="flex h-12 w-12 items-center justify-center rounded-xl border"
-          style={{
-            borderColor: 'var(--pb-border)',
-            backgroundColor: 'var(--pb-bg-surface)',
-            color: 'var(--pb-text-muted)',
-          }}
-        >
-          <Mail className="h-5 w-5" />
-        </div>
-        <h3 className="mt-3 text-sm font-medium">Select a message to inspect</h3>
-        <p className="mt-1 max-w-sm text-xs" style={{ color: 'var(--pb-text-muted)' }}>
-          Use the <code>Up</code> and <code>Down</code> arrow keys to step through messages or search by
-          sender, subject, date range, and body text.
+      <section
+        className={`no-print workspace-pane flex flex-1 flex-col items-center justify-center p-8 text-center ${className}`}
+        style={{ backgroundColor: 'var(--pb-bg-surface)' }}
+      >
+        <Mail
+          className="h-6 w-6"
+          style={{ color: 'var(--pb-text-muted)' }}
+          aria-hidden="true"
+        />
+        <h3 className="mt-3 text-sm font-medium">No message selected</h3>
+        <p className="mt-1 max-w-xs text-xs" style={{ color: 'var(--pb-text-muted)' }}>
+          Choose a message from the list or navigate with the Up and Down arrow keys.
         </p>
       </section>
     );
@@ -202,67 +211,78 @@ export function ReadingPane({
 
   return (
     <section
-      className="print-reading-pane workspace-pane flex min-w-0 flex-1 flex-col overflow-y-auto"
+      className={`print-reading-pane workspace-pane pb-safe-bottom flex min-w-0 flex-1 flex-col overflow-y-auto ${className}`}
       style={{ backgroundColor: 'var(--pb-bg-surface)' }}
       aria-label="Reading pane"
     >
-      {/* Header & Action Toolbar */}
-      <div className="border-b px-6 py-4" style={{ borderColor: 'var(--pb-border)' }}>
+      {/* Mobile back navigation bar */}
+      {onBackToMessages && (
+        <div
+          className="no-print sticky top-0 z-10 flex items-center border-b px-3 py-1.5 md:hidden"
+          style={{
+            backgroundColor: 'var(--pb-bg-surface)',
+            borderColor: 'var(--pb-border)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={onBackToMessages}
+            className="pb-control pb-hover inline-flex items-center gap-1.5 rounded-md px-2 text-xs font-medium"
+            style={{ color: 'var(--pb-text-secondary)' }}
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            <span className="truncate">{folderName}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Message Header */}
+      <div className="border-b px-4 py-4 sm:px-6" style={{ borderColor: 'var(--pb-border)' }}>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
-              <span
-                className="font-mono-code rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase"
-                style={{
-                  borderColor: 'var(--pb-border)',
-                  backgroundColor: 'var(--pb-bg-muted)',
-                  color: 'var(--pb-text-secondary)',
-                }}
-              >
-                .{message.format}
-              </span>
-              <span className="text-xs" style={{ color: 'var(--pb-text-muted)' }}>
-                {formatFullDate(message.date)}
-              </span>
+            <div className="flex flex-wrap items-center gap-2 text-xs" style={{ color: 'var(--pb-text-muted)' }}>
+              <span className="font-mono-code text-[11px] uppercase">.{message.format}</span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">{formatFullDate(message.date)}</span>
             </div>
-            <h1 className="mt-1.5 text-lg font-semibold leading-snug break-words">
+            <h1 className="mt-1 text-base font-semibold leading-snug tracking-tight break-words sm:text-lg">
               {message.subject || '(No Subject)'}
             </h1>
           </div>
 
-          <div className="no-print flex shrink-0 items-center gap-2">
+          <div className="no-print flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               onClick={handlePrint}
-              className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors hover:opacity-80"
+              className="pb-control pb-hover inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors"
               style={{
                 borderColor: 'var(--pb-border)',
-                backgroundColor: 'var(--pb-bg-muted)',
+                color: 'var(--pb-text-secondary)',
               }}
             >
-              <Printer className="h-3.5 w-3.5" />
-              <span>Print / Save as PDF</span>
+              <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Print</span>
             </button>
 
             <button
               type="button"
               onClick={() => onExportEml(message.id)}
-              className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90"
+              className="pb-control pb-hover inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors"
               style={{
-                borderColor: 'var(--pb-accent)',
-                backgroundColor: 'var(--pb-accent)',
+                borderColor: 'var(--pb-border-strong)',
+                color: 'var(--pb-text-primary)',
               }}
             >
-              <Download className="h-3.5 w-3.5" />
-              <span>Export as .eml</span>
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Export .eml</span>
             </button>
           </div>
         </div>
 
-        <dl className="mt-3 grid gap-1.5 text-xs">
+        <dl className="mt-3 grid gap-1 text-xs">
           <div className="flex gap-2">
-            <dt className="w-12 shrink-0 font-medium" style={{ color: 'var(--pb-text-muted)' }}>
-              From:
+            <dt className="w-11 shrink-0 font-medium" style={{ color: 'var(--pb-text-muted)' }}>
+              From
             </dt>
             <dd className="min-w-0 break-words font-medium">
               {formatEmailAddress(message.from)}
@@ -271,8 +291,8 @@ export function ReadingPane({
 
           {message.to.length > 0 && (
             <div className="flex gap-2">
-              <dt className="w-12 shrink-0 font-medium" style={{ color: 'var(--pb-text-muted)' }}>
-                To:
+              <dt className="w-11 shrink-0 font-medium" style={{ color: 'var(--pb-text-muted)' }}>
+                To
               </dt>
               <dd className="min-w-0 break-words" style={{ color: 'var(--pb-text-secondary)' }}>
                 {message.to.map(formatEmailAddress).join(', ')}
@@ -282,8 +302,8 @@ export function ReadingPane({
 
           {message.cc.length > 0 && (
             <div className="flex gap-2">
-              <dt className="w-12 shrink-0 font-medium" style={{ color: 'var(--pb-text-muted)' }}>
-                CC:
+              <dt className="w-11 shrink-0 font-medium" style={{ color: 'var(--pb-text-muted)' }}>
+                CC
               </dt>
               <dd className="min-w-0 break-words" style={{ color: 'var(--pb-text-secondary)' }}>
                 {message.cc.map(formatEmailAddress).join(', ')}
@@ -293,8 +313,8 @@ export function ReadingPane({
 
           {message.bcc.length > 0 && (
             <div className="flex gap-2">
-              <dt className="w-12 shrink-0 font-medium" style={{ color: 'var(--pb-text-muted)' }}>
-                BCC:
+              <dt className="w-11 shrink-0 font-medium" style={{ color: 'var(--pb-text-muted)' }}>
+                BCC
               </dt>
               <dd className="min-w-0 break-words" style={{ color: 'var(--pb-text-secondary)' }}>
                 {message.bcc.map(formatEmailAddress).join(', ')}
@@ -310,18 +330,18 @@ export function ReadingPane({
               onClick={() => setShowRawHeaders((v) => !v)}
               aria-expanded={showRawHeaders}
               className="inline-flex items-center gap-1 text-[11px] font-medium hover:underline"
-              style={{ color: 'var(--pb-accent)' }}
+              style={{ color: 'var(--pb-text-secondary)' }}
             >
               {showRawHeaders ? (
-                <ChevronUp className="h-3.5 w-3.5" />
+                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
               ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              <span>{showRawHeaders ? 'Hide Raw Internet Headers' : 'Show Raw Internet Headers'}</span>
+              <span>{showRawHeaders ? 'Hide headers' : 'Show internet headers'}</span>
             </button>
 
             {showRawHeaders && (
-              <pre className="code-surface-dark font-mono-code mt-2 max-h-56 overflow-auto rounded-lg p-3 text-[11px] leading-relaxed">
+              <pre className="code-surface-dark font-mono-code mt-2 max-h-56 overflow-auto rounded-md p-3 text-[11px] leading-relaxed">
                 {message.headersRaw}
               </pre>
             )}
@@ -329,21 +349,24 @@ export function ReadingPane({
         )}
       </div>
 
-      {/* Attachment Bar */}
+      {/* Attachments */}
       {allDownloadableAttachments.length > 0 && (
         <div
-          className="no-print border-b px-6 py-3"
+          className="no-print border-b px-4 py-3 sm:px-6"
           style={{
             borderColor: 'var(--pb-border)',
-            backgroundColor: 'var(--pb-bg-muted)',
+            backgroundColor: 'var(--pb-bg-app)',
           }}
         >
           <div className="mb-2 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-medium">
-              <Paperclip className="h-3.5 w-3.5" style={{ color: 'var(--pb-text-muted)' }} />
+            <div
+              className="flex items-center gap-1.5 text-xs font-medium"
+              style={{ color: 'var(--pb-text-secondary)' }}
+            >
+              <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
                 {allDownloadableAttachments.length}{' '}
-                {allDownloadableAttachments.length === 1 ? 'Attachment' : 'Attachments'}
+                {allDownloadableAttachments.length === 1 ? 'attachment' : 'attachments'}
               </span>
             </div>
 
@@ -352,18 +375,19 @@ export function ReadingPane({
                 type="button"
                 disabled={isZippingAtts}
                 onClick={handleDownloadAllZip}
-                className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors hover:opacity-80 disabled:opacity-50"
+                className="pb-hover inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50"
                 style={{
                   borderColor: 'var(--pb-border)',
                   backgroundColor: 'var(--pb-bg-surface)',
+                  color: 'var(--pb-text-secondary)',
                 }}
               >
                 {isZippingAtts ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                 ) : (
-                  <Archive className="h-3 w-3" />
+                  <Archive className="h-3 w-3" aria-hidden="true" />
                 )}
-                <span>Download All as ZIP</span>
+                <span>Download all (.zip)</span>
               </button>
             )}
           </div>
@@ -376,22 +400,30 @@ export function ReadingPane({
                   key={att.id}
                   type="button"
                   onClick={() => triggerBlobDownload(att.data, att.mimeType, att.filename)}
-                  className="group flex max-w-xs items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors hover:opacity-85"
+                  className="pb-control pb-hover group flex max-w-xs items-center gap-2 rounded-md border px-2.5 py-1.5 text-left text-xs transition-colors"
                   style={{
                     borderColor: 'var(--pb-border)',
                     backgroundColor: 'var(--pb-bg-surface)',
                   }}
                   title={`Download ${att.filename} (${formatBytes(att.size)})`}
                 >
-                  <Icon className="h-4 w-4 shrink-0" style={{ color: 'var(--pb-accent)' }} />
+                  <Icon
+                    className="h-3.5 w-3.5 shrink-0"
+                    style={{ color: 'var(--pb-text-muted)' }}
+                    aria-hidden="true"
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="truncate font-medium">{att.filename}</div>
-                    <div className="text-[10px]" style={{ color: 'var(--pb-text-muted)' }}>
+                    <div
+                      className="font-mono-code text-[10px] tabular-nums"
+                      style={{ color: 'var(--pb-text-muted)' }}
+                    >
                       {formatBytes(att.size)}
                     </div>
                   </div>
                   <Download
-                    className="h-3.5 w-3.5 shrink-0 opacity-60 transition-opacity group-hover:opacity-100"
+                    className="h-3.5 w-3.5 shrink-0 opacity-50 transition-opacity group-hover:opacity-100"
+                    aria-hidden="true"
                   />
                 </button>
               );
@@ -400,25 +432,24 @@ export function ReadingPane({
         </div>
       )}
 
-      {/* Remote Pixel Privacy Banner */}
+      {/* External image privacy notice */}
       {sanitized && (sanitized.blockedExternalCount > 0 || !blockExternalImages) && (
         <div
-          className="no-print flex flex-wrap items-center justify-between gap-2 border-b px-6 py-2 text-xs"
+          className="no-print flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs sm:px-6"
           style={{
-            borderColor: 'var(--pb-border)',
-            backgroundColor: blockExternalImages
-              ? 'rgba(245, 158, 11, 0.1)'
-              : 'rgba(14, 165, 233, 0.1)',
+            borderColor: 'var(--pb-warn-border)',
+            backgroundColor: 'var(--pb-warn-bg)',
+            color: 'var(--pb-warn-text)',
           }}
         >
           <div className="flex items-center gap-2">
-            <Shield className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+            <Shield className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>
               {blockExternalImages
-                ? `External images blocked for privacy (${sanitized.blockedExternalCount} remote ${
+                ? `External images blocked (${sanitized.blockedExternalCount} remote ${
                     sanitized.blockedExternalCount === 1 ? 'reference' : 'references'
                   } stripped)`
-                : 'External image references unstripped in HTML (still air-gapped by img-src CSP)'}
+                : 'External image tags unstripped (still blocked from loading by CSP)'}
             </span>
           </div>
           <button
@@ -426,48 +457,48 @@ export function ReadingPane({
             onClick={() => setBlockExternalImages((v) => !v)}
             className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium"
             style={{
-              borderColor: 'var(--pb-border)',
+              borderColor: 'var(--pb-warn-border)',
               backgroundColor: 'var(--pb-bg-surface)',
+              color: 'var(--pb-text-primary)',
             }}
           >
             {blockExternalImages ? (
               <>
-                <Eye className="h-3 w-3" />
-                <span>Allow External Images</span>
+                <Eye className="h-3 w-3" aria-hidden="true" />
+                <span>Show URLs</span>
               </>
             ) : (
               <>
-                <EyeOff className="h-3 w-3" />
-                <span>Block External Images</span>
+                <EyeOff className="h-3 w-3" aria-hidden="true" />
+                <span>Strip URLs</span>
               </>
             )}
           </button>
         </div>
       )}
 
-      {/* View Switcher Tabs */}
+      {/* View mode tabs */}
       <div
-        className="no-print flex items-center justify-between border-b px-6"
+        className="no-print flex items-center border-b px-4 sm:px-6"
         style={{
           borderColor: 'var(--pb-border)',
-          backgroundColor: 'var(--pb-bg-muted)',
+          backgroundColor: 'var(--pb-bg-surface)',
         }}
       >
-        <div className="flex items-center gap-1" role="tablist" aria-label="Message view mode">
+        <div className="flex items-center gap-4" role="tablist" aria-label="Message view mode">
           {(
             [
-              { id: 'html', label: 'HTML View', Icon: Eye },
-              { id: 'text', label: 'Plain Text View', Icon: FileText },
+              { id: 'html', label: 'HTML' },
+              { id: 'text', label: 'Plain text' },
               {
                 id: 'raw',
                 label:
                   message.mapiProperties && message.mapiProperties.length > 0
-                    ? 'Raw Source / MAPI Properties'
-                    : 'Raw Source',
-                Icon: Code2,
+                    ? 'Source / MAPI'
+                    : 'Source',
               },
             ] as const
-          ).map(({ id, label, Icon }) => {
+          ).map(({ id, label }) => {
             const active = activeTab === id;
             return (
               <button
@@ -476,21 +507,20 @@ export function ReadingPane({
                 role="tab"
                 aria-selected={active}
                 onClick={() => setActiveTab(id)}
-                className="inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors"
+                className="border-b-2 py-2.5 text-xs font-medium transition-colors"
                 style={{
-                  borderColor: active ? 'var(--pb-accent)' : 'transparent',
+                  borderColor: active ? 'var(--pb-text-primary)' : 'transparent',
                   color: active ? 'var(--pb-text-primary)' : 'var(--pb-text-muted)',
                 }}
               >
-                <Icon className="h-3.5 w-3.5" />
-                <span>{label}</span>
+                {label}
               </button>
             );
           })}
         </div>
       </div>
 
-      {/* Body Viewport */}
+      {/* Body content */}
       <div className="flex-1">
         {activeTab === 'html' && sanitized && (
           <iframe
@@ -505,7 +535,7 @@ export function ReadingPane({
         )}
 
         {activeTab === 'text' && (
-          <div className="p-6">
+          <div className="p-4 sm:p-6">
             <pre
               className="font-mono-code whitespace-pre-wrap break-words text-xs leading-relaxed"
               style={{ color: 'var(--pb-text-primary)' }}
@@ -516,31 +546,38 @@ export function ReadingPane({
         )}
 
         {activeTab === 'raw' && (
-          <div className="space-y-6 p-6">
+          <div className="space-y-6 p-4 sm:p-6">
             {message.mapiProperties && message.mapiProperties.length > 0 && (
               <div>
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--pb-text-secondary)' }}>
+                  <h2
+                    className="text-xs font-semibold"
+                    style={{ color: 'var(--pb-text-secondary)' }}
+                  >
                     MAPI Properties ({filteredMapi.length})
-                  </h3>
+                  </h2>
                   <input
                     type="text"
                     value={mapiFilter}
                     onChange={(e) => setMapiFilter(e.target.value)}
                     placeholder="Filter tag, name, or value…"
+                    aria-label="Filter MAPI properties"
                     className="rounded-md border bg-transparent px-2.5 py-1 text-xs outline-none"
                     style={{ borderColor: 'var(--pb-border)' }}
                   />
                 </div>
                 <div
-                  className="max-h-96 overflow-auto rounded-lg border"
+                  className="max-h-96 overflow-auto rounded-md border"
                   style={{ borderColor: 'var(--pb-border)' }}
+                  tabIndex={0}
+                  role="region"
+                  aria-label="MAPI properties table"
                 >
                   <table className="w-full border-collapse text-left text-xs">
                     <thead
                       className="sticky top-0 border-b text-[11px]"
                       style={{
-                        backgroundColor: 'var(--pb-bg-muted)',
+                        backgroundColor: 'var(--pb-bg-app)',
                         borderColor: 'var(--pb-border)',
                         color: 'var(--pb-text-secondary)',
                       }}
@@ -577,13 +614,18 @@ export function ReadingPane({
             )}
 
             <div>
-              <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--pb-text-secondary)' }}>
+              <h2
+                className="mb-2 text-xs font-semibold"
+                style={{ color: 'var(--pb-text-secondary)' }}
+              >
                 {message.format === 'eml' || message.format === 'mbox'
                   ? 'Raw RFC 5322 Source'
                   : 'Transport Internet Headers'}
-              </h3>
-              <pre className="code-surface-dark font-mono-code max-h-[32rem] overflow-auto rounded-lg p-4 text-[11px] leading-relaxed">
-                {message.rawSource || message.headersRaw || '(No transport internet headers stored on this item)'}
+              </h2>
+              <pre className="code-surface-dark font-mono-code max-h-[32rem] overflow-auto rounded-md p-4 text-[11px] leading-relaxed">
+                {message.rawSource ||
+                  message.headersRaw ||
+                  '(No transport internet headers stored on this item)'}
               </pre>
             </div>
           </div>

@@ -6,7 +6,7 @@ import {
   Folder,
   FolderOpen,
   Inbox,
-  MailCheck,
+  Mail,
   Search,
   Send,
   ShieldAlert,
@@ -20,6 +20,7 @@ interface FolderTreeProps {
   folders: FolderNode[];
   selectedFolderId: string | null;
   onSelectFolder: (folderId: string) => void;
+  className?: string;
 }
 
 function getFolderIcon(kind: FolderKind, isSelected: boolean) {
@@ -37,7 +38,7 @@ function getFolderIcon(kind: FolderKind, isSelected: boolean) {
     case 'junk':
       return ShieldAlert;
     case 'imported':
-      return MailCheck;
+      return Mail;
     default:
       return isSelected ? FolderOpen : Folder;
   }
@@ -59,11 +60,19 @@ function filterTree(nodes: FolderNode[], query: string): FolderNode[] {
   return out;
 }
 
-export function FolderTree({ folders, selectedFolderId, onSelectFolder }: FolderTreeProps) {
+export function FolderTree({
+  folders,
+  selectedFolderId,
+  onSelectFolder,
+  className = '',
+}: FolderTreeProps) {
   const [filterText, setFilterText] = useState('');
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
 
-  const visibleFolders = useMemo(() => filterTree(folders, filterText.trim()), [folders, filterText]);
+  const visibleFolders = useMemo(
+    () => filterTree(folders, filterText.trim()),
+    [folders, filterText],
+  );
 
   const toggleExpand = (id: string) => {
     setCollapsed((prev) => {
@@ -83,10 +92,12 @@ export function FolderTree({ folders, selectedFolderId, onSelectFolder }: Folder
     return (
       <div key={node.id}>
         <div
-          className="group flex items-center gap-1 rounded-md px-1.5 py-1 text-xs transition-colors"
+          className={`group flex items-center gap-1 rounded-md px-1.5 py-1 text-[0.8125rem] transition-colors ${
+            isSelected ? '' : 'pb-hover'
+          }`}
           style={{
             paddingLeft: `${depth * 14 + 6}px`,
-            backgroundColor: isSelected ? 'var(--pb-bg-selected)' : 'transparent',
+            backgroundColor: isSelected ? 'var(--pb-bg-selected)' : undefined,
             color: isSelected ? 'var(--pb-text-primary)' : 'var(--pb-text-secondary)',
           }}
         >
@@ -97,45 +108,46 @@ export function FolderTree({ folders, selectedFolderId, onSelectFolder }: Folder
                 e.stopPropagation();
                 toggleExpand(node.id);
               }}
-              className="flex h-4 w-4 shrink-0 items-center justify-center rounded hover:opacity-75"
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded opacity-70 hover:opacity-100"
               aria-label={isExpanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
             >
               {isExpanded ? (
-                <ChevronDown className="h-3.5 w-3.5" />
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
               ) : (
-                <ChevronRight className="h-3.5 w-3.5" />
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
               )}
             </button>
           ) : (
-            <span className="h-4 w-4 shrink-0" />
+            <span className="h-5 w-5 shrink-0" aria-hidden="true" />
           )}
 
           <button
             type="button"
             onClick={() => onSelectFolder(node.id)}
-            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+            className="pb-control flex min-w-0 flex-1 items-center gap-2 text-left"
           >
             <Icon
               className="h-3.5 w-3.5 shrink-0"
               style={{ color: isSelected ? 'var(--pb-accent)' : 'var(--pb-text-muted)' }}
+              aria-hidden="true"
             />
-            <span className={`truncate ${isSelected ? 'font-semibold' : 'font-medium'}`}>
+            <span className={`truncate ${isSelected ? 'font-semibold' : 'font-normal'}`}>
               {node.name}
             </span>
           </button>
 
-          <div className="flex shrink-0 items-center gap-1 text-[11px]">
+          <div className="flex shrink-0 items-center gap-1.5 pr-1 text-[11px] tabular-nums">
             {node.unreadCount > 0 && (
               <span
-                className="rounded-full px-1.5 py-0.25 font-semibold text-white"
-                style={{ backgroundColor: 'var(--pb-accent)' }}
+                className="font-semibold"
+                style={{ color: 'var(--pb-accent-ink)' }}
                 title={`${node.unreadCount} unread`}
               >
-                {node.unreadCount}
+                {node.unreadCount.toLocaleString()}
               </span>
             )}
             {node.totalCount > 0 && (
-              <span className="tabular-nums" style={{ color: 'var(--pb-text-muted)' }}>
+              <span style={{ color: 'var(--pb-text-muted)' }}>
                 {node.totalCount.toLocaleString()}
               </span>
             )}
@@ -153,9 +165,9 @@ export function FolderTree({ folders, selectedFolderId, onSelectFolder }: Folder
 
   return (
     <aside
-      className="no-print workspace-pane flex h-full w-64 shrink-0 flex-col border-r"
+      className={`no-print workspace-pane flex h-full w-full shrink-0 flex-col border-r lg:w-60 ${className}`}
       style={{
-        backgroundColor: 'var(--pb-bg-surface)',
+        backgroundColor: 'var(--pb-bg-app)',
         borderColor: 'var(--pb-border)',
       }}
       aria-label="Mail folders"
@@ -165,10 +177,14 @@ export function FolderTree({ folders, selectedFolderId, onSelectFolder }: Folder
           className="flex items-center gap-1.5 rounded-md border px-2 py-1"
           style={{
             borderColor: 'var(--pb-border)',
-            backgroundColor: 'var(--pb-bg-muted)',
+            backgroundColor: 'var(--pb-bg-surface)',
           }}
         >
-          <Search className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--pb-text-muted)' }} />
+          <Search
+            className="h-3.5 w-3.5 shrink-0"
+            style={{ color: 'var(--pb-text-muted)' }}
+            aria-hidden="true"
+          />
           <input
             type="text"
             value={filterText}
@@ -180,7 +196,7 @@ export function FolderTree({ folders, selectedFolderId, onSelectFolder }: Folder
             }}
             placeholder="Filter folders…"
             aria-label="Filter folders"
-            className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-slate-400"
+            className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-zinc-500"
           />
           {filterText && (
             <button
@@ -189,13 +205,13 @@ export function FolderTree({ folders, selectedFolderId, onSelectFolder }: Folder
               aria-label="Clear folder filter"
               className="rounded p-0.5 hover:opacity-75"
             >
-              <X className="h-3 w-3" />
+              <X className="h-3 w-3" aria-hidden="true" />
             </button>
           )}
         </div>
       </div>
 
-      <nav className="flex-1 space-y-0.5 overflow-y-auto p-2">
+      <nav className="pb-safe-bottom flex-1 space-y-0.5 overflow-y-auto p-2">
         {visibleFolders.length === 0 ? (
           <p className="px-2 py-4 text-center text-xs" style={{ color: 'var(--pb-text-muted)' }}>
             No matching folders
