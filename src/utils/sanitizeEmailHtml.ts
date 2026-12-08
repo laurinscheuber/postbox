@@ -312,6 +312,22 @@ export function sanitizeEmailHtml(
       border-left: 2px solid ${isDark ? '#3f3f46' : '#d4d4d8'};
       color: ${isDark ? '#a1a1aa' : '#52525b'};
     }
+    ::highlight(search-results) {
+      background-color: ${isDark ? '#fef08a' : '#fde047'};
+      color: #111113;
+      text-decoration: underline;
+      text-decoration-thickness: 2px;
+      text-underline-offset: 2px;
+    }
+    mark.pb-search-mark {
+      background-color: ${isDark ? '#fef08a' : '#fde047'};
+      color: #111113;
+      text-decoration: underline;
+      text-decoration-thickness: 2px;
+      text-underline-offset: 2px;
+      padding: 0 1px;
+      border-radius: 2px;
+    }
     @media print {
       html, body {
         background: #ffffff !important;

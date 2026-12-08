@@ -3,6 +3,7 @@ import type {
   AttachmentItem,
   EmailAddress,
   FolderNode,
+  IndexedAttachmentItem,
   MessageDetail,
   MessageSummary,
 } from '../../types/mail';
@@ -74,6 +75,21 @@ function toUint8Array(content: ArrayBuffer | Uint8Array | string, encoding?: 'ba
   return textEncoder.encode(content);
 }
 
+function extractReferences(parsed: Email): string[] | undefined {
+  let raw = typeof parsed.references === 'string' ? parsed.references : '';
+  if (!raw.trim() && parsed.headerLines) {
+    const refHeader = parsed.headerLines.find((h) => h.key.toLowerCase() === 'references');
+    if (refHeader?.line) {
+      raw = refHeader.line.replace(/^references:\s*/i, '');
+    }
+  }
+  if (!raw.trim()) return undefined;
+  const ids = raw.match(/<[^>]+>/g);
+  if (ids && ids.length > 0) return ids;
+  const parts = raw.split(/\s+/).filter(Boolean);
+  return parts.length > 0 ? parts : undefined;
+}
+
 function convertPostalMimeEmail(
   parsed: Email,
   rawText: string,
@@ -116,6 +132,9 @@ function convertPostalMimeEmail(
   });
 
   const headersRaw = (parsed.headerLines ?? []).map((h) => h.line).join('\n');
+  const messageIdHeader = parsed.messageId?.trim() || undefined;
+  const inReplyTo = parsed.inReplyTo?.trim() || undefined;
+  const references = extractReferences(parsed);
 
   const summary: MessageSummary = {
     id: meta.id,
@@ -123,6 +142,7 @@ function convertPostalMimeEmail(
     folderPath: meta.folderPath,
     archiveId: meta.archiveId,
     format: meta.format,
+    itemKind: 'mail',
     subject,
     senderName: from.name || from.address || 'Unknown Sender',
     senderAddress: from.address,
@@ -133,6 +153,10 @@ function convertPostalMimeEmail(
     hasAttachments: attachments.length > 0,
     isRead: true,
     size: meta.size,
+    conversationTopic: subject,
+    messageIdHeader,
+    inReplyTo,
+    references,
   };
 
   const detail: MessageDetail = {
@@ -169,6 +193,26 @@ export async function parseEmlFile(
     fallbackSubject: file.name.replace(/\.eml$/i, ''),
     fallbackTimestamp: file.lastModified,
   });
+}
+
+export async function parseEmlBytes(
+  bytes: Uint8Array,
+  filename: string,
+  id: string,
+): Promise<MessageDetail> {
+  const rawText = decodeSmartTextBytes(bytes);
+  const parsed = await PostalMime.parse(bytes);
+  const { detail } = convertPostalMimeEmail(parsed, rawText, {
+    id,
+    folderId: 'embedded',
+    folderPath: 'Embedded Message',
+    archiveId: 'embedded',
+    format: 'eml',
+    size: bytes.byteLength,
+    fallbackSubject: filename.replace(/\.eml$/i, ''),
+    fallbackTimestamp: Date.now(),
+  });
+  return detail;
 }
 
 /**
@@ -420,4 +464,38 @@ export async function readMboxMessageBodyText(
   const unescapedBytes = unescapeMboxFromBytes(new Uint8Array(buf));
   const parsed = await PostalMime.parse(unescapedBytes);
   return (parsed.text || '').trim() || (parsed.html ? stripHtmlToText(parsed.html) : '');
+}
+
+export async function listMboxMessageAttachmentsMeta(
+  session: MboxArchiveSession,
+  summary: MessageSummary,
+): Promise<IndexedAttachmentItem[]> {
+  const detail = await loadMboxMessageDetail(session, summary.id);
+  if (!detail || detail.attachments.length === 0) return [];
+  return detail.attachments.map((att, idx) => ({
+    id: att.id,
+    messageId: summary.id,
+    attachmentIndex: idx,
+    filename: att.filename,
+    mimeType: att.mimeType,
+    size: att.size,
+    isInline: att.isInline,
+    messageSubject: summary.subject,
+    senderName: summary.senderName,
+    senderAddress: summary.senderAddress,
+    date: summary.date,
+    timestamp: summary.timestamp,
+    folderId: summary.folderId,
+    folderPath: summary.folderPath,
+  }));
+}
+
+export async function loadMboxSingleAttachment(
+  session: MboxArchiveSession,
+  messageId: string,
+  attachmentIndex: number,
+): Promise<AttachmentItem | null> {
+  const detail = await loadMboxMessageDetail(session, messageId);
+  if (!detail) return null;
+  return detail.attachments[attachmentIndex] ?? null;
 }

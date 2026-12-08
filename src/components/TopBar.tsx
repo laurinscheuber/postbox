@@ -1,4 +1,5 @@
 import {
+  Command,
   Download,
   Github,
   Lock,
@@ -28,6 +29,7 @@ interface TopBarProps {
   onAddFiles: (files: File[]) => void;
   onClearSession: () => void;
   onTriggerInstall: () => void;
+  onOpenCommandPalette?: () => void;
 }
 
 const CSP_DISPLAY =
@@ -44,6 +46,7 @@ export function TopBar({
   onAddFiles,
   onClearSession,
   onTriggerInstall,
+  onOpenCommandPalette,
 }: TopBarProps) {
   const [showSecurityDialog, setShowSecurityDialog] = useState(false);
   const [showInstallDialog, setShowInstallDialog] = useState(false);
@@ -110,6 +113,23 @@ export function TopBar({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {archives.length > 0 && onOpenCommandPalette && (
+            <button
+              type="button"
+              onClick={onOpenCommandPalette}
+              className="pb-control pb-hover inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-colors"
+              style={{
+                borderColor: 'var(--pb-border)',
+                color: 'var(--pb-text-secondary)',
+              }}
+              title="Open Command Palette (⌘K / Ctrl+K)"
+              aria-label="Open Command Palette"
+            >
+              <Command className="h-3 w-3" aria-hidden="true" />
+              <span className="font-mono-code hidden text-[11px] sm:inline">K</span>
+            </button>
+          )}
+
           {archives.length > 0 && (
             <>
               <label

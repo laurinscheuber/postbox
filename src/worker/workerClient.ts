@@ -1,9 +1,12 @@
 import type {
+  AttachmentItem,
   FolderNode,
+  IndexedAttachmentItem,
   LoadedArchiveInfo,
   MessageDetail,
   MessageSummary,
   SearchFilter,
+  SearchScope,
   WorkerProgressEvent,
   WorkerRequest,
   WorkerResponse,
@@ -30,12 +33,23 @@ export interface SearchStreamUpdate {
   cancelled?: boolean;
 }
 
+export interface AttachmentScanStreamUpdate {
+  batch: IndexedAttachmentItem[];
+  scannedFolders: number;
+  totalFolders: number;
+  scannedMessages: number;
+  totalMessages: number;
+  done: boolean;
+  cancelled?: boolean;
+}
+
 type PendingRequest = {
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
   onProgress?: (event: WorkerProgressEvent) => void;
   onFolderBatch?: (update: FolderStreamUpdate) => void;
   onSearchBatch?: (update: SearchStreamUpdate) => void;
+  onAttachmentBatch?: (update: AttachmentScanStreamUpdate) => void;
 };
 
 export interface StreamHandle {
@@ -99,6 +113,22 @@ export class MailWorkerClient {
         return;
       }
 
+      if (msg.type === 'ATTACHMENTS_BATCH') {
+        entry.onAttachmentBatch?.({
+          batch: msg.batch,
+          scannedFolders: msg.scannedFolders,
+          totalFolders: msg.totalFolders,
+          scannedMessages: msg.scannedMessages,
+          totalMessages: msg.totalMessages,
+          done: msg.done,
+          cancelled: msg.cancelled,
+        });
+        if (!msg.done) return;
+        this.pending.delete(msg.requestId);
+        entry.resolve(undefined);
+        return;
+      }
+
       this.pending.delete(msg.requestId);
       if (msg.type === 'ERROR') {
         entry.reject(new Error(msg.message));
@@ -124,6 +154,7 @@ export class MailWorkerClient {
       onProgress?: (event: WorkerProgressEvent) => void;
       onFolderBatch?: (update: FolderStreamUpdate) => void;
       onSearchBatch?: (update: SearchStreamUpdate) => void;
+      onAttachmentBatch?: (update: AttachmentScanStreamUpdate) => void;
     },
   ): { requestId: string; promise: Promise<T> } {
     this.reqCounter += 1;
@@ -137,6 +168,7 @@ export class MailWorkerClient {
         onProgress: callbacks?.onProgress,
         onFolderBatch: callbacks?.onFolderBatch,
         onSearchBatch: callbacks?.onSearchBatch,
+        onAttachmentBatch: callbacks?.onAttachmentBatch,
       });
       this.worker.postMessage(message);
     });
@@ -205,6 +237,40 @@ export class MailWorkerClient {
     };
   }
 
+  streamScanAttachments(
+    scope: SearchScope,
+    folderId: string,
+    onBatch: (update: AttachmentScanStreamUpdate) => void,
+  ): StreamHandle {
+    const { requestId, promise } = this.send<void>(
+      { type: 'SCAN_ATTACHMENTS', scope, folderId },
+      { onAttachmentBatch: onBatch },
+    );
+    return {
+      requestId,
+      promise,
+      cancel: () => this.cancelTask(requestId),
+    };
+  }
+
+  async getAttachmentData(messageId: string, attachmentIndex: number): Promise<AttachmentItem> {
+    const res = await this.send<Extract<WorkerResponse, { type: 'ATTACHMENT_DATA' }>>({
+      type: 'GET_ATTACHMENT_DATA',
+      messageId,
+      attachmentIndex,
+    }).promise;
+    return res.attachment;
+  }
+
+  async parseEmbeddedFile(filename: string, bytes: Uint8Array): Promise<MessageDetail> {
+    const res = await this.send<Extract<WorkerResponse, { type: 'EMBEDDED_MESSAGE_DETAIL' }>>({
+      type: 'PARSE_EMBEDDED_FILE',
+      filename,
+      bytes: bytes.slice(),
+    }).promise;
+    return res.detail;
+  }
+
   async getMessageDetail(messageId: string): Promise<MessageDetail> {
     const res = await this.send<Extract<WorkerResponse, { type: 'MESSAGE_DETAIL' }>>({
       type: 'GET_MESSAGE_DETAIL',
@@ -230,6 +296,30 @@ export class MailWorkerClient {
       { onProgress },
     ).promise;
     return { filename: res.filename, bytes: res.bytes };
+  }
+
+  async exportSelectedZip(
+    messageIds: string[],
+    includeManifest = true,
+    onProgress?: (event: WorkerProgressEvent) => void,
+  ): Promise<{ filename: string; bytes: Uint8Array }> {
+    const res = await this.send<Extract<WorkerResponse, { type: 'FOLDER_ZIP_EXPORTED' }>>(
+      { type: 'EXPORT_SELECTED_ZIP', messageIds, includeManifest },
+      { onProgress },
+    ).promise;
+    return { filename: res.filename, bytes: res.bytes };
+  }
+
+  async exportAuditReport(
+    messageIds: string[],
+    format: 'csv' | 'json',
+    onProgress?: (event: WorkerProgressEvent) => void,
+  ): Promise<{ filename: string; mimeType: string; bytes: Uint8Array }> {
+    const res = await this.send<Extract<WorkerResponse, { type: 'AUDIT_REPORT_EXPORTED' }>>(
+      { type: 'EXPORT_AUDIT_REPORT', messageIds, format },
+      { onProgress },
+    ).promise;
+    return { filename: res.filename, mimeType: res.mimeType, bytes: res.bytes };
   }
 
   /**

@@ -310,6 +310,10 @@ export class PstEngine {
     return this.reader.size;
   }
 
+  getNamedPropertyId(lid: number, guidIdx: number): number {
+    return this.nameToIdNumeric.get(`${lid}:${guidIdx}`) ?? 0;
+  }
+
   getReaderStats() {
     return this.reader.getStats();
   }

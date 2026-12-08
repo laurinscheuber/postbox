@@ -1,27 +1,48 @@
 import { Buffer } from 'buffer';
 import JSZip from 'jszip';
 import type {
+  AttachmentItem,
+  EmailAddress,
   FolderNode,
+  IndexedAttachmentItem,
   LoadedArchiveInfo,
   MessageDetail,
   MessageSummary,
   SearchFilter,
+  SearchScope,
   WorkerRequest,
   WorkerResponse,
 } from '../types/mail';
+import {
+  buildAuditCsv,
+  buildAuditJson,
+  computeSha256Hex,
+  type AuditMessageRow,
+} from '../utils/auditExport';
 import { sanitizeExportFilename, serializeMessageToEml } from '../utils/emlSerializer';
+import {
+  evaluateMessageHeaderFilter,
+  matchesAttachmentFilenames,
+  matchesBodyTerms,
+  parseSearchQuery,
+} from '../utils/searchQuery';
 import { sortMessages } from '../utils/sortMessages';
 import {
   indexMboxFile,
+  listMboxMessageAttachmentsMeta,
   loadMboxMessageDetail,
+  loadMboxSingleAttachment,
+  parseEmlBytes,
   parseEmlFile,
   readMboxMessageBodyText,
   type MboxArchiveSession,
   type ParsedEmlRecord,
 } from './parsers/emlMboxAdapter';
-import { parseMsgFile, type ParsedMsgRecord } from './parsers/msgAdapter';
+import { parseMsgBytes, parseMsgFile, type ParsedMsgRecord } from './parsers/msgAdapter';
 import {
+  listPstMessageAttachmentsMeta,
   loadPstMessageDetail,
+  loadPstSingleAttachment,
   openPstArchive,
   parsePstMessageId,
   readPstMessageBodyText,
@@ -148,45 +169,115 @@ async function readMessageBodyForSearch(msg: MessageSummary): Promise<string> {
   return await readPstMessageBodyText(pst, parsed.msgNid);
 }
 
-function buildMatchSnippet(text: string, queryLower: string): string {
-  const idx = text.toLowerCase().indexOf(queryLower);
-  if (idx === -1) return '';
-  const start = Math.max(0, idx - 45);
-  const end = Math.min(text.length, idx + queryLower.length + 95);
+async function listMessageAttachmentsMeta(
+  msg: MessageSummary,
+): Promise<IndexedAttachmentItem[]> {
+  if (!msg.hasAttachments) return [];
+  if (msg.format === 'msg' || msg.format === 'eml') {
+    const rec = importedRecords.get(msg.id);
+    if (!rec) return [];
+    return rec.detail.attachments.map((att, idx) => ({
+      id: att.id,
+      messageId: msg.id,
+      attachmentIndex: idx,
+      filename: att.filename,
+      mimeType: att.mimeType,
+      size: att.size,
+      isInline: att.isInline,
+      messageSubject: msg.subject,
+      senderName: msg.senderName,
+      senderAddress: msg.senderAddress,
+      date: msg.date,
+      timestamp: msg.timestamp,
+      folderId: msg.folderId,
+      folderPath: msg.folderPath,
+    }));
+  }
+  if (msg.format === 'mbox') {
+    const mbox = mboxSessions.get(msg.archiveId);
+    if (!mbox) return [];
+    return await listMboxMessageAttachmentsMeta(mbox, msg);
+  }
+  const pst = pstSessions.get(msg.archiveId);
+  if (!pst) return [];
+  return await listPstMessageAttachmentsMeta(pst, msg);
+}
+
+async function resolveSingleAttachment(
+  messageId: string,
+  attachmentIndex: number,
+): Promise<AttachmentItem | null> {
+  const imported = importedRecords.get(messageId);
+  if (imported) {
+    const att = imported.detail.attachments[attachmentIndex];
+    if (!att) return null;
+    // Clone bytes so transferring to the main thread does not detach our in-memory copy
+    return { ...att, data: att.data.slice() };
+  }
+
+  for (const mbox of mboxSessions.values()) {
+    if (mbox.spansById.has(messageId)) {
+      return await loadMboxSingleAttachment(mbox, messageId, attachmentIndex);
+    }
+  }
+
+  const pstId = parsePstMessageId(messageId);
+  if (pstId) {
+    const pst = pstSessions.get(pstId.archiveId);
+    if (pst) {
+      return await loadPstSingleAttachment(pst, messageId, attachmentIndex);
+    }
+  }
+
+  return null;
+}
+
+function buildMatchSnippet(text: string, terms: readonly string[]): string {
+  if (!text || terms.length === 0) return '';
+  const lower = text.toLowerCase();
+  let bestIdx = -1;
+  let bestLen = 0;
+  for (const t of terms) {
+    if (!t) continue;
+    const idx = lower.indexOf(t);
+    if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+      bestIdx = idx;
+      bestLen = t.length;
+    }
+  }
+  if (bestIdx === -1) return '';
+  const start = Math.max(0, bestIdx - 45);
+  const end = Math.min(text.length, bestIdx + bestLen + 95);
   const prefix = start > 0 ? '…' : '';
   const suffix = end < text.length ? '…' : '';
   return `${prefix}${text.slice(start, end).replace(/\s+/g, ' ').trim()}${suffix}`;
 }
 
-function matchesMetadata(
-  msg: MessageSummary,
-  filter: SearchFilter,
-  queryLower: string,
-  fromTs: number | null,
-  toTs: number | null,
-): { passesPreFilter: boolean; matchesHeaderText: boolean } {
-  if (filter.hasAttachmentsOnly && !msg.hasAttachments) {
-    return { passesPreFilter: false, matchesHeaderText: false };
-  }
-  if (fromTs !== null && !Number.isNaN(fromTs) && (msg.timestamp === 0 || msg.timestamp < fromTs)) {
-    return { passesPreFilter: false, matchesHeaderText: false };
-  }
-  if (toTs !== null && !Number.isNaN(toTs) && (msg.timestamp === 0 || msg.timestamp > toTs)) {
-    return { passesPreFilter: false, matchesHeaderText: false };
-  }
-  if (!queryLower) {
-    return { passesPreFilter: true, matchesHeaderText: true };
-  }
+function formatAddressList(list: readonly EmailAddress[]): string {
+  return list
+    .map((a) => (a.name && a.address ? `${a.name} <${a.address}>` : a.address || a.name))
+    .filter(Boolean)
+    .join('; ');
+}
 
-  const headerHit =
-    msg.subject.toLowerCase().includes(queryLower) ||
-    msg.senderName.toLowerCase().includes(queryLower) ||
-    msg.senderAddress.toLowerCase().includes(queryLower) ||
-    msg.toSummary.toLowerCase().includes(queryLower) ||
-    (msg.date ? msg.date.toLowerCase().includes(queryLower) : false) ||
-    msg.snippet.toLowerCase().includes(queryLower);
-
-  return { passesPreFilter: true, matchesHeaderText: headerHit };
+async function buildAuditRow(detail: MessageDetail, emlBytes: Uint8Array): Promise<AuditMessageRow> {
+  const sha256 = await computeSha256Hex(emlBytes);
+  return {
+    id: detail.id,
+    dateUtc: detail.date ?? '',
+    folderPath: detail.folderPath,
+    itemKind: detail.itemKind ?? 'mail',
+    fromName: detail.from.name || detail.senderName,
+    fromAddress: detail.from.address || detail.senderAddress,
+    to: formatAddressList(detail.to) || detail.toSummary,
+    cc: formatAddressList(detail.cc),
+    subject: detail.subject,
+    attachmentCount: detail.attachments.length,
+    attachmentNames: detail.attachments.map((a) => a.filename).join('; '),
+    messageIdHeader: detail.messageIdHeader ?? '',
+    sizeBytes: detail.size ?? emlBytes.byteLength,
+    sha256,
+  };
 }
 
 async function streamFolderToClient(requestId: string, folderId: string): Promise<void> {
@@ -302,17 +393,25 @@ async function streamFolderToClient(requestId: string, folderId: string): Promis
   });
 }
 
-function collectSearchFolderIds(filter: SearchFilter): string[] {
-  if (filter.scope === 'folder') {
-    return filter.folderId ? [filter.folderId] : [];
+function getFolderPathForId(folderId: string): string {
+  if (folderId === VIRTUAL_IMPORTED_FOLDER_ID) return 'Imported Messages';
+  const ref = folderToArchive.get(folderId);
+  if (!ref) return '';
+  if (ref.kind === 'mbox') return mboxSessions.get(ref.archiveId)?.folderNode.path ?? '';
+  return pstSessions.get(ref.archiveId)?.foldersById.get(folderId)?.node.path ?? '';
+}
+
+function collectTargetFolderIds(scope: SearchScope, folderId: string): string[] {
+  if (scope === 'folder') {
+    return folderId ? [folderId] : [];
   }
   const ids: string[] = [];
   if (importedOrder.length > 0) ids.push(VIRTUAL_IMPORTED_FOLDER_ID);
   for (const pst of pstSessions.values()) {
-    for (const folderId of pst.allFolderIds) {
-      const meta = pst.foldersById.get(folderId);
+    for (const fId of pst.allFolderIds) {
+      const meta = pst.foldersById.get(fId);
       if (meta && meta.node.totalCount > 0) {
-        ids.push(folderId);
+        ids.push(fId);
       }
     }
   }
@@ -322,63 +421,70 @@ function collectSearchFolderIds(filter: SearchFilter): string[] {
   return ids;
 }
 
-async function handleStreamingSearch(requestId: string, filter: SearchFilter): Promise<void> {
-  const isCancelled = () => cancelledRequests.has(requestId);
-  const queryLower = filter.query.trim().toLowerCase();
-  const fromTs = filter.dateFrom ? new Date(`${filter.dateFrom}T00:00:00`).getTime() : null;
-  const toTs = filter.dateTo ? new Date(`${filter.dateTo}T23:59:59.999`).getTime() : null;
-  const targetFolderIds = collectSearchFolderIds(filter);
-
-  const totalFolders = targetFolderIds.length;
-  let totalMessagesEst = 0;
-  for (const fId of targetFolderIds) {
-    if (fId === VIRTUAL_IMPORTED_FOLDER_ID) totalMessagesEst += importedOrder.length;
-    else {
+function estimateTotalMessages(folderIds: readonly string[]): number {
+  let total = 0;
+  for (const fId of folderIds) {
+    if (fId === VIRTUAL_IMPORTED_FOLDER_ID) {
+      total += importedOrder.length;
+    } else {
       const ref = folderToArchive.get(fId);
       if (ref?.kind === 'mbox') {
-        totalMessagesEst += mboxSessions.get(ref.archiveId)?.messages.length ?? 0;
+        total += mboxSessions.get(ref.archiveId)?.messages.length ?? 0;
       } else if (ref?.kind === 'pst') {
-        totalMessagesEst += pstSessions.get(ref.archiveId)?.foldersById.get(fId)?.node.totalCount ?? 0;
+        total += pstSessions.get(ref.archiveId)?.foldersById.get(fId)?.node.totalCount ?? 0;
       }
     }
   }
+  return total;
+}
+
+async function handleStreamingSearch(requestId: string, filter: SearchFilter): Promise<void> {
+  const isCancelled = () => cancelledRequests.has(requestId);
+  const parsedQuery = parseSearchQuery(filter.query);
+  const fromTs = filter.dateFrom ? new Date(`${filter.dateFrom}T00:00:00`).getTime() : null;
+  const toTs = filter.dateTo ? new Date(`${filter.dateTo}T23:59:59.999`).getTime() : null;
+  const starredSet = filter.starredIds ? new Set(filter.starredIds) : undefined;
+
+  let targetFolderIds = collectTargetFolderIds(filter.scope, filter.folderId);
+  if (parsedQuery.folderTerms.length > 0) {
+    targetFolderIds = targetFolderIds.filter((fId) => {
+      const pathLower = getFolderPathForId(fId).toLowerCase();
+      return parsedQuery.folderTerms.every((term) => pathLower.includes(term));
+    });
+  }
+
+  const totalFolders = targetFolderIds.length;
+  const totalMessagesEst = estimateTotalMessages(targetFolderIds);
 
   let scannedFolders = 0;
   let scannedMessages = 0;
 
   const processBatch = async (headers: MessageSummary[]) => {
     const matched: MessageSummary[] = [];
-    let bodyReadsInTick = 0;
+    let expensiveReadsInTick = 0;
 
     for (const msg of headers) {
       if (isCancelled()) break;
       scannedMessages += 1;
 
-      const { passesPreFilter, matchesHeaderText } = matchesMetadata(
-        msg,
-        filter,
-        queryLower,
-        fromTs,
-        toTs,
-      );
+      const { passesPreFilter, matchesHeaderText, needsAttachmentCheck } =
+        evaluateMessageHeaderFilter(msg, parsedQuery, {
+          hasAttachmentsOnly: filter.hasAttachmentsOnly,
+          fromTs,
+          toTs,
+          starredOnly: filter.starredOnly,
+          starredSet,
+        });
       if (!passesPreFilter) continue;
 
-      if (matchesHeaderText) {
-        matched.push(msg);
-        continue;
-      }
-
-      if (filter.searchBodies && queryLower) {
-        // Stream body check for this message and immediately let body string be GC'd
-        const bodyText = await readMessageBodyForSearch(msg);
-        bodyReadsInTick += 1;
-        if (bodyText && bodyText.toLowerCase().includes(queryLower)) {
-          const hitSnippet = buildMatchSnippet(bodyText, queryLower);
-          matched.push(hitSnippet ? { ...msg, snippet: hitSnippet } : msg);
-        }
-        if (bodyReadsInTick >= 25) {
-          bodyReadsInTick = 0;
-          if (matched.length > 0) {
+      if (needsAttachmentCheck) {
+        if (!msg.hasAttachments) continue;
+        const attMeta = await listMessageAttachmentsMeta(msg);
+        expensiveReadsInTick += 1;
+        const filenames = attMeta.map((a) => a.filename);
+        if (!matchesAttachmentFilenames(filenames, parsedQuery)) {
+          if (expensiveReadsInTick >= 25) {
+            expensiveReadsInTick = 0;
             post({
               type: 'SEARCH_RESULTS_BATCH',
               requestId,
@@ -389,18 +495,37 @@ async function handleStreamingSearch(requestId: string, filter: SearchFilter): P
               totalMessages: Math.max(totalMessagesEst, scannedMessages),
               done: false,
             });
-          } else {
-            post({
-              type: 'SEARCH_RESULTS_BATCH',
-              requestId,
-              batch: [],
-              scannedFolders,
-              totalFolders,
-              scannedMessages,
-              totalMessages: Math.max(totalMessagesEst, scannedMessages),
-              done: false,
-            });
+            await yieldTick();
           }
+          continue;
+        }
+      }
+
+      if (matchesHeaderText) {
+        matched.push(msg);
+        continue;
+      }
+
+      if (filter.searchBodies && parsedQuery.textTerms.length > 0) {
+        // Stream body check for this message and immediately let body string be GC'd
+        const bodyText = await readMessageBodyForSearch(msg);
+        expensiveReadsInTick += 1;
+        if (bodyText && matchesBodyTerms(bodyText.toLowerCase(), parsedQuery)) {
+          const hitSnippet = buildMatchSnippet(bodyText, parsedQuery.textTerms);
+          matched.push(hitSnippet ? { ...msg, snippet: hitSnippet } : msg);
+        }
+        if (expensiveReadsInTick >= 25) {
+          expensiveReadsInTick = 0;
+          post({
+            type: 'SEARCH_RESULTS_BATCH',
+            requestId,
+            batch: matched.splice(0, matched.length),
+            scannedFolders,
+            totalFolders,
+            scannedMessages,
+            totalMessages: Math.max(totalMessagesEst, scannedMessages),
+            done: false,
+          });
           await yieldTick();
         }
       }
@@ -457,6 +582,111 @@ async function handleStreamingSearch(requestId: string, filter: SearchFilter): P
 
   post({
     type: 'SEARCH_RESULTS_BATCH',
+    requestId,
+    batch: [],
+    scannedFolders,
+    totalFolders,
+    scannedMessages,
+    totalMessages: Math.max(totalMessagesEst, scannedMessages),
+    done: true,
+    cancelled: isCancelled(),
+  });
+}
+
+async function handleScanAttachments(
+  requestId: string,
+  scope: SearchScope,
+  folderId: string,
+): Promise<void> {
+  const isCancelled = () => cancelledRequests.has(requestId);
+  const targetFolderIds = collectTargetFolderIds(scope, folderId);
+  const totalFolders = targetFolderIds.length;
+  const totalMessagesEst = estimateTotalMessages(targetFolderIds);
+
+  let scannedFolders = 0;
+  let scannedMessages = 0;
+
+  const inspectHeaders = async (headers: MessageSummary[]) => {
+    const batch: IndexedAttachmentItem[] = [];
+    let inspectsInTick = 0;
+
+    for (const msg of headers) {
+      if (isCancelled()) break;
+      scannedMessages += 1;
+      if (!msg.hasAttachments) continue;
+
+      const items = await listMessageAttachmentsMeta(msg);
+      inspectsInTick += 1;
+      if (items.length > 0) {
+        batch.push(...items);
+      }
+
+      if (batch.length >= 40 || inspectsInTick >= 30) {
+        inspectsInTick = 0;
+        post({
+          type: 'ATTACHMENTS_BATCH',
+          requestId,
+          batch: batch.splice(0, batch.length),
+          scannedFolders,
+          totalFolders,
+          scannedMessages,
+          totalMessages: Math.max(totalMessagesEst, scannedMessages),
+          done: false,
+        });
+        await yieldTick();
+      }
+    }
+
+    if (!isCancelled()) {
+      post({
+        type: 'ATTACHMENTS_BATCH',
+        requestId,
+        batch,
+        scannedFolders,
+        totalFolders,
+        scannedMessages,
+        totalMessages: Math.max(totalMessagesEst, scannedMessages),
+        done: false,
+      });
+    }
+  };
+
+  for (let fIdx = 0; fIdx < targetFolderIds.length; fIdx += 1) {
+    if (isCancelled()) break;
+    const fId = targetFolderIds[fIdx];
+
+    if (fId === VIRTUAL_IMPORTED_FOLDER_ID) {
+      await inspectHeaders(getImportedSummaries());
+    } else {
+      const ref = folderToArchive.get(fId);
+      if (ref?.kind === 'mbox') {
+        const list = mboxSessions.get(ref.archiveId)?.messages ?? [];
+        for (let i = 0; i < list.length; i += 250) {
+          if (isCancelled()) break;
+          await inspectHeaders(list.slice(i, i + 250));
+          await yieldTick();
+        }
+      } else if (ref?.kind === 'pst') {
+        const pst = pstSessions.get(ref.archiveId);
+        if (pst) {
+          await streamPstFolderHeaders(pst, fId, {
+            batchSize: 500,
+            useCache: scope === 'folder',
+            isCancelled,
+            onBatch: async (batch) => {
+              await inspectHeaders(batch);
+            },
+          });
+        }
+      }
+    }
+
+    scannedFolders = fIdx + 1;
+    await yieldTick();
+  }
+
+  post({
+    type: 'ATTACHMENTS_BATCH',
     requestId,
     batch: [],
     scannedFolders,
@@ -625,6 +855,46 @@ async function dispatchRequest(req: WorkerRequest): Promise<void> {
         cancelledRequests.delete(req.requestId);
         break;
       }
+      case 'SCAN_ATTACHMENTS': {
+        await handleScanAttachments(req.requestId, req.scope, req.folderId);
+        cancelledRequests.delete(req.requestId);
+        break;
+      }
+      case 'GET_ATTACHMENT_DATA': {
+        const attachment = await resolveSingleAttachment(req.messageId, req.attachmentIndex);
+        if (!attachment) {
+          post({
+            type: 'ERROR',
+            requestId: req.requestId,
+            message: 'Attachment could not be loaded.',
+          });
+          return;
+        }
+        const ownedBytes =
+          attachment.data.byteOffset === 0 &&
+          attachment.data.byteLength === attachment.data.buffer.byteLength
+            ? attachment.data
+            : attachment.data.slice();
+        post(
+          {
+            type: 'ATTACHMENT_DATA',
+            requestId: req.requestId,
+            attachment: { ...attachment, data: ownedBytes },
+          },
+          [ownedBytes.buffer],
+        );
+        break;
+      }
+      case 'PARSE_EMBEDDED_FILE': {
+        const ext = getExtension(req.filename);
+        const embeddedId = `embedded:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+        const detail =
+          ext === 'msg'
+            ? await parseMsgBytes(req.bytes, req.filename, embeddedId)
+            : await parseEmlBytes(req.bytes, req.filename, embeddedId);
+        post({ type: 'EMBEDDED_MESSAGE_DETAIL', requestId: req.requestId, detail });
+        break;
+      }
       case 'GET_MESSAGE_DETAIL': {
         const detail = await resolveMessageDetail(req.messageId);
         if (!detail) {
@@ -676,6 +946,78 @@ async function dispatchRequest(req: WorkerRequest): Promise<void> {
         const filename = sanitizeExportFilename(`postbox-folder-${Date.now()}`, '.zip');
         post(
           { type: 'FOLDER_ZIP_EXPORTED', requestId: req.requestId, filename, bytes },
+          [bytes.buffer],
+        );
+        break;
+      }
+      case 'EXPORT_SELECTED_ZIP': {
+        const zip = new JSZip();
+        const usedNames = new Map<string, number>();
+        const auditRows: AuditMessageRow[] = [];
+        const includeManifest = req.includeManifest !== false;
+        const total = req.messageIds.length;
+
+        for (let i = 0; i < total; i += 1) {
+          if (i === 0 || i % 5 === 0 || i === total - 1) {
+            emitProgress(req.requestId, 'Bundling selected messages…', i + 1, total);
+          }
+          const detail = await resolveMessageDetail(req.messageIds[i]);
+          if (!detail) continue;
+          const emlBytes = serializeMessageToEml(detail);
+          const baseName = sanitizeExportFilename(detail.subject || `message-${i + 1}`, '.eml');
+          const count = usedNames.get(baseName) ?? 0;
+          usedNames.set(baseName, count + 1);
+          const uniqueName =
+            count === 0 ? baseName : baseName.replace(/\.eml$/i, ` (${count + 1}).eml`);
+          zip.file(uniqueName, emlBytes);
+          if (includeManifest) {
+            auditRows.push(await buildAuditRow(detail, emlBytes));
+          }
+        }
+
+        if (includeManifest && auditRows.length > 0) {
+          zip.file('audit-manifest.csv', buildAuditCsv(auditRows));
+        }
+
+        const bytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+        const filename = sanitizeExportFilename(`postbox-selection-${Date.now()}`, '.zip');
+        post(
+          { type: 'FOLDER_ZIP_EXPORTED', requestId: req.requestId, filename, bytes },
+          [bytes.buffer],
+        );
+        break;
+      }
+      case 'EXPORT_AUDIT_REPORT': {
+        const auditRows: AuditMessageRow[] = [];
+        const total = req.messageIds.length;
+
+        for (let i = 0; i < total; i += 1) {
+          if (i === 0 || i % 10 === 0 || i === total - 1) {
+            emitProgress(req.requestId, 'Computing SHA-256 audit hashes…', i + 1, total);
+          }
+          const detail = await resolveMessageDetail(req.messageIds[i]);
+          if (!detail) continue;
+          const emlBytes = serializeMessageToEml(detail);
+          auditRows.push(await buildAuditRow(detail, emlBytes));
+        }
+
+        const archiveNames = loadedArchives.map((a) => a.name);
+        const bytes =
+          req.format === 'json'
+            ? buildAuditJson(auditRows, archiveNames)
+            : buildAuditCsv(auditRows);
+        const ext = req.format === 'json' ? '.json' : '.csv';
+        const mimeType =
+          req.format === 'json' ? 'application/json;charset=utf-8' : 'text/csv;charset=utf-8';
+        const filename = sanitizeExportFilename(`postbox-audit-${Date.now()}`, ext);
+        post(
+          {
+            type: 'AUDIT_REPORT_EXPORTED',
+            requestId: req.requestId,
+            filename,
+            mimeType,
+            bytes,
+          },
           [bytes.buffer],
         );
         break;

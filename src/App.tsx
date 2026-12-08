@@ -1,20 +1,34 @@
+import JSZip from 'jszip';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AttachmentPreviewDialog } from './components/AttachmentPreviewDialog';
+import { CommandPalette, type CommandPaletteItem } from './components/CommandPalette';
 import { DropzoneScreen } from './components/DropzoneScreen';
 import { MailWorkspace } from './components/MailWorkspace';
 import type { ListScanProgress } from './components/MessageList';
+import type { ReadingViewTab } from './components/ReadingPane';
 import { TopBar } from './components/TopBar';
 import type {
+  AttachmentItem,
   FolderNode,
+  IndexedAttachmentItem,
   LoadedArchiveInfo,
   MessageDetail,
   MessageSortOrder,
   MessageSummary,
   SearchFilter,
+  SearchScope,
   WorkerProgressEvent,
 } from './types/mail';
-import { triggerBlobDownload } from './utils/formatters';
+import { sanitizeExportFilename } from './utils/emlSerializer';
+import {
+  formatEmailAddress,
+  formatFullDate,
+  toBlobPart,
+  triggerBlobDownload,
+} from './utils/formatters';
 import { usePwaInstall } from './utils/pwa';
 import { createSampleMboxFile } from './utils/sampleArchive';
+import { parseSearchQuery } from './utils/searchQuery';
 import { sortMessages } from './utils/sortMessages';
 import {
   applyColorSchemePreference,
@@ -23,6 +37,7 @@ import {
   resolveEffectiveTheme,
   type ColorSchemePreference,
 } from './utils/theme';
+import { groupMessagesIntoThreads } from './utils/threadMessages';
 import { MailWorkerClient, type StreamHandle } from './worker/workerClient';
 
 function findFolderName(nodes: FolderNode[], id: string | null): string {
@@ -35,6 +50,18 @@ function findFolderName(nodes: FolderNode[], id: string | null): string {
   return 'Messages';
 }
 
+function flattenFolders(nodes: FolderNode[]): FolderNode[] {
+  const out: FolderNode[] = [];
+  const walk = (list: FolderNode[]) => {
+    for (const n of list) {
+      out.push(n);
+      if (n.children.length > 0) walk(n.children);
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
 const DEFAULT_FILTER: SearchFilter = {
   folderId: '',
   scope: 'folder',
@@ -43,14 +70,18 @@ const DEFAULT_FILTER: SearchFilter = {
   dateFrom: '',
   dateTo: '',
   hasAttachmentsOnly: false,
+  starredOnly: false,
 };
 
 export default function App() {
   const workerRef = useRef<MailWorkerClient | null>(null);
   const activeObjectUrlsRef = useRef<Set<string>>(new Set());
   const activeStreamRef = useRef<StreamHandle | null>(null);
+  const attachmentStreamRef = useRef<StreamHandle | null>(null);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectedMessageIdRef = useRef<string | null>(null);
+  const lastCheckedIdRef = useRef<string | null>(null);
+  const lastKeyGRef = useRef<number>(0);
   const handleFilesSelectedRef = useRef<(files: File[]) => Promise<void>>(async () => {});
 
   if (!workerRef.current) {
@@ -78,15 +109,60 @@ export default function App() {
   const [sortAnnouncement, setSortAnnouncement] = useState('');
   const userSelectedDuringStreamRef = useRef(false);
 
+  // Power features state
+  const [threadMode, setThreadMode] = useState(false);
+  const [starredIds, setStarredIds] = useState<Set<string>>(() => new Set());
+  const starredIdsRef = useRef<Set<string>>(starredIds);
+  starredIdsRef.current = starredIds;
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
+
+  const [workspaceMode, setWorkspaceMode] = useState<'messages' | 'attachments'>('messages');
+  const [attachmentScope, setAttachmentScope] = useState<SearchScope>('folder');
+  const [indexedAttachments, setIndexedAttachments] = useState<IndexedAttachmentItem[]>([]);
+  const [isScanningAttachments, setIsScanningAttachments] = useState(false);
+  const [attachmentScanProgress, setAttachmentScanProgress] = useState<{
+    scannedFolders: number;
+    totalFolders: number;
+    scannedMessages: number;
+    totalMessages: number;
+  } | null>(null);
+
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewAttachment, setPreviewAttachment] = useState<AttachmentItem | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [commandPaletteShortcuts, setCommandPaletteShortcuts] = useState(false);
+  const [requestedTab, setRequestedTab] = useState<{ tab: ReadingViewTab; seq: number } | null>(
+    null,
+  );
+  const [searchFocusSeq, setSearchFocusSeq] = useState(0);
+
   const [isLoadingFiles, setIsLoadingFiles] = useState(false);
   const [isFolderLoading, setIsFolderLoading] = useState(false);
   const [scanProgress, setScanProgress] = useState<ListScanProgress | null>(null);
   const [isMessageLoading, setIsMessageLoading] = useState(false);
   const [isExportingZip, setIsExportingZip] = useState(false);
+  const [isExportingBatch, setIsExportingBatch] = useState(false);
+  const [batchPrintDetails, setBatchPrintDetails] = useState<MessageDetail[] | null>(null);
   const [progressText, setProgressText] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
 
   selectedMessageIdRef.current = selectedMessageId;
+
+  const parsedQuery = useMemo(() => parseSearchQuery(filter.query), [filter.query]);
+
+  const threads = useMemo(
+    () => (threadMode ? groupMessagesIntoThreads(messages, sortOrder) : []),
+    [threadMode, messages, sortOrder],
+  );
+
+  const activeThreadMessages = useMemo(() => {
+    if (!threadMode || !selectedMessageId) return undefined;
+    const match = threads.find((t) => t.messages.some((m) => m.id === selectedMessageId));
+    return match && match.messages.length > 1 ? match.messages : undefined;
+  }, [threadMode, threads, selectedMessageId]);
 
   const revokeAllActiveObjectUrls = useCallback(() => {
     for (const url of activeObjectUrlsRef.current) {
@@ -106,6 +182,15 @@ export default function App() {
     }
     setScanProgress(null);
     setIsFolderLoading(false);
+  }, []);
+
+  const cancelAttachmentScan = useCallback(() => {
+    if (attachmentStreamRef.current) {
+      attachmentStreamRef.current.cancel();
+      attachmentStreamRef.current = null;
+    }
+    setIsScanningAttachments(false);
+    setAttachmentScanProgress(null);
   }, []);
 
   useEffect(() => {
@@ -147,10 +232,10 @@ export default function App() {
     });
   }, []);
 
-  const handleColorSchemeChange = (pref: ColorSchemePreference) => {
+  const handleColorSchemeChange = useCallback((pref: ColorSchemePreference) => {
     setColorScheme(pref);
     applyColorSchemePreference(pref);
-  };
+  }, []);
 
   const registerObjectUrls = useCallback((urls: string[]) => {
     for (const url of urls) {
@@ -208,6 +293,67 @@ export default function App() {
     [handleSelectMessage],
   );
 
+  const handleLoadThreadMessage = useCallback(async (messageId: string) => {
+    const client = workerRef.current;
+    if (!client) return null;
+    try {
+      return await client.getMessageDetail(messageId);
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const startAttachmentScan = useCallback(
+    (scope: SearchScope, folderId: string) => {
+      const client = workerRef.current;
+      if (!client) return;
+
+      cancelAttachmentScan();
+      setIndexedAttachments([]);
+      setIsScanningAttachments(true);
+      setAttachmentScanProgress({
+        scannedFolders: 0,
+        totalFolders: scope === 'folder' ? 1 : 0,
+        scannedMessages: 0,
+        totalMessages: 0,
+      });
+
+      const accumulated: IndexedAttachmentItem[] = [];
+      const handle = client.streamScanAttachments(scope, folderId, (update) => {
+        if (attachmentStreamRef.current?.requestId !== handle.requestId) return;
+
+        if (update.batch.length > 0) {
+          accumulated.push(...update.batch);
+          setIndexedAttachments([...accumulated]);
+        }
+
+        if (update.done) {
+          setIsScanningAttachments(false);
+          setAttachmentScanProgress(null);
+          attachmentStreamRef.current = null;
+        } else {
+          setAttachmentScanProgress({
+            scannedFolders: update.scannedFolders,
+            totalFolders: update.totalFolders,
+            scannedMessages: update.scannedMessages,
+            totalMessages: update.totalMessages,
+          });
+        }
+      });
+
+      attachmentStreamRef.current = handle;
+      handle.promise.catch((err) => {
+        if (attachmentStreamRef.current?.requestId === handle.requestId) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setWarnings((prev) => [...prev, msg]);
+          setIsScanningAttachments(false);
+          setAttachmentScanProgress(null);
+        }
+      });
+    },
+    [cancelAttachmentScan],
+  );
+
   const streamFolder = useCallback(
     (folderId: string) => {
       const client = workerRef.current;
@@ -217,6 +363,8 @@ export default function App() {
       revokeAllActiveObjectUrls();
       userSelectedDuringStreamRef.current = false;
       setSortAnnouncement('');
+      setCheckedIds(new Set());
+      lastCheckedIdRef.current = null;
 
       setSelectedFolderId(folderId);
       setFilter({ ...DEFAULT_FILTER, folderId });
@@ -231,6 +379,10 @@ export default function App() {
         scannedMessages: 0,
         totalMessages: 0,
       });
+
+      if (workspaceMode === 'attachments' && attachmentScope === 'folder') {
+        startAttachmentScan('folder', folderId);
+      }
 
       let firstBatchHandled = false;
       let accumulated: MessageSummary[] = [];
@@ -294,7 +446,14 @@ export default function App() {
         }
       });
     },
-    [cancelActiveStream, handleSelectMessage, revokeAllActiveObjectUrls],
+    [
+      attachmentScope,
+      cancelActiveStream,
+      handleSelectMessage,
+      revokeAllActiveObjectUrls,
+      startAttachmentScan,
+      workspaceMode,
+    ],
   );
 
   const handleFilesSelected = async (files: File[]) => {
@@ -340,7 +499,8 @@ export default function App() {
         !nextFilter.query.trim() &&
         !nextFilter.dateFrom &&
         !nextFilter.dateTo &&
-        !nextFilter.hasAttachmentsOnly;
+        !nextFilter.hasAttachmentsOnly &&
+        !nextFilter.starredOnly;
 
       if (isEmptyFolderFilter) {
         if (nextFilter.folderId) {
@@ -361,10 +521,16 @@ export default function App() {
         totalMessages: 0,
       });
 
+      const parsed = parseSearchQuery(nextFilter.query);
+      const needsStars = Boolean(nextFilter.starredOnly) || parsed.isStarred !== undefined;
+      const workerFilter: SearchFilter = needsStars
+        ? { ...nextFilter, starredIds: Array.from(starredIdsRef.current) }
+        : nextFilter;
+
       let accumulated: MessageSummary[] = [];
       let batchesSinceSort = 0;
 
-      const handle = client.streamSearchMessages(nextFilter, (update) => {
+      const handle = client.streamSearchMessages(workerFilter, (update) => {
         if (activeStreamRef.current?.requestId !== handle.requestId) return;
 
         if (update.batch.length > 0) {
@@ -448,7 +614,169 @@ export default function App() {
     });
   }, []);
 
-  const handleExportEml = async (messageId: string) => {
+  const handleToggleStar = useCallback((messageId: string) => {
+    setStarredIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(messageId)) next.delete(messageId);
+      else next.add(messageId);
+      return next;
+    });
+  }, []);
+
+  const displayedRowIds = useMemo(
+    () => (threadMode ? threads.map((t) => t.latestMessage.id) : messages.map((m) => m.id)),
+    [threadMode, threads, messages],
+  );
+
+  const handleToggleCheck = useCallback(
+    (messageId: string, shiftKey: boolean) => {
+      setCheckedIds((prev) => {
+        const next = new Set(prev);
+        if (shiftKey && lastCheckedIdRef.current) {
+          const idxA = displayedRowIds.indexOf(lastCheckedIdRef.current);
+          const idxB = displayedRowIds.indexOf(messageId);
+          if (idxA !== -1 && idxB !== -1) {
+            const [lo, hi] = idxA <= idxB ? [idxA, idxB] : [idxB, idxA];
+            for (let i = lo; i <= hi; i += 1) {
+              next.add(displayedRowIds[i]);
+            }
+            lastCheckedIdRef.current = messageId;
+            return next;
+          }
+        }
+        if (next.has(messageId)) next.delete(messageId);
+        else next.add(messageId);
+        lastCheckedIdRef.current = messageId;
+        return next;
+      });
+    },
+    [displayedRowIds],
+  );
+
+  const handleSelectAllChecked = useCallback((ids: string[]) => {
+    setCheckedIds(new Set(ids));
+  }, []);
+
+  const handleClearChecked = useCallback(() => {
+    setCheckedIds(new Set());
+    lastCheckedIdRef.current = null;
+  }, []);
+
+  const handleWorkspaceModeChange = useCallback(
+    (mode: 'messages' | 'attachments') => {
+      setWorkspaceMode(mode);
+      if (mode === 'attachments') {
+        startAttachmentScan(attachmentScope, selectedFolderId || '');
+      } else {
+        cancelAttachmentScan();
+      }
+    },
+    [attachmentScope, cancelAttachmentScan, selectedFolderId, startAttachmentScan],
+  );
+
+  const handleAttachmentScopeChange = useCallback(
+    (scope: SearchScope) => {
+      setAttachmentScope(scope);
+      if (workspaceMode === 'attachments') {
+        startAttachmentScan(scope, selectedFolderId || '');
+      }
+    },
+    [selectedFolderId, startAttachmentScan, workspaceMode],
+  );
+
+  const handlePreviewAttachmentItem = useCallback((att: AttachmentItem) => {
+    setPreviewError(null);
+    setPreviewLoading(false);
+    setPreviewAttachment(att);
+    setPreviewOpen(true);
+  }, []);
+
+  const handlePreviewIndexedAttachment = useCallback(async (item: IndexedAttachmentItem) => {
+    const client = workerRef.current;
+    if (!client) return;
+    setPreviewOpen(true);
+    setPreviewAttachment(null);
+    setPreviewError(null);
+    setPreviewLoading(true);
+    try {
+      const att = await client.getAttachmentData(item.messageId, item.attachmentIndex);
+      setPreviewAttachment(att);
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : 'Unable to load attachment.');
+    } finally {
+      setPreviewLoading(false);
+    }
+  }, []);
+
+  const handleDownloadIndexedAttachment = useCallback(async (item: IndexedAttachmentItem) => {
+    const client = workerRef.current;
+    if (!client) return;
+    try {
+      const att = await client.getAttachmentData(item.messageId, item.attachmentIndex);
+      triggerBlobDownload(att.data, att.mimeType, att.filename);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setWarnings((prev) => [...prev, msg]);
+    }
+  }, []);
+
+  const handleOpenAttachmentSourceMessage = useCallback(
+    (item: IndexedAttachmentItem) => {
+      cancelAttachmentScan();
+      setWorkspaceMode('messages');
+      userSelectedDuringStreamRef.current = true;
+      void handleSelectMessage(item.messageId);
+    },
+    [cancelAttachmentScan, handleSelectMessage],
+  );
+
+  const handleDownloadSelectedAttachmentsZip = useCallback(
+    async (items: IndexedAttachmentItem[]) => {
+      const client = workerRef.current;
+      if (!client || items.length === 0) return;
+      const zip = new JSZip();
+      const usedNames = new Map<string, number>();
+
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        setProgressText(`Bundling attachments (${i + 1}/${items.length})…`);
+        try {
+          const att = await client.getAttachmentData(item.messageId, item.attachmentIndex);
+          const count = usedNames.get(att.filename) ?? 0;
+          usedNames.set(att.filename, count + 1);
+          const name = count === 0 ? att.filename : `${count + 1}-${att.filename}`;
+          zip.file(name, att.data);
+        } catch {
+          // Skip unreadable attachment
+        }
+      }
+
+      try {
+        const bytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+        triggerBlobDownload(
+          bytes,
+          'application/zip',
+          sanitizeExportFilename(`postbox-attachments-${Date.now()}`, '.zip'),
+        );
+      } finally {
+        setProgressText(null);
+      }
+    },
+    [],
+  );
+
+  const handleParseEmbeddedFile = useCallback(async (filename: string, bytes: Uint8Array) => {
+    const client = workerRef.current;
+    if (!client) throw new Error('Worker unavailable');
+    return await client.parseEmbeddedFile(filename, bytes);
+  }, []);
+
+  const handleImportEmbeddedFile = useCallback((filename: string, bytes: Uint8Array) => {
+    const file = new File([toBlobPart(bytes)], filename, { type: 'application/octet-stream' });
+    void handleFilesSelectedRef.current([file]);
+  }, []);
+
+  const handleExportEml = useCallback(async (messageId: string) => {
     const client = workerRef.current;
     if (!client) return;
     try {
@@ -458,9 +786,9 @@ export default function App() {
       const msg = err instanceof Error ? err.message : String(err);
       setWarnings((prev) => [...prev, msg]);
     }
-  };
+  }, []);
 
-  const handleExportFolderZip = async () => {
+  const handleExportFolderZip = useCallback(async () => {
     const client = workerRef.current;
     if (!client || !selectedFolderId) return;
     setIsExportingZip(true);
@@ -474,10 +802,87 @@ export default function App() {
       setIsExportingZip(false);
       setProgressText(null);
     }
-  };
+  }, [handleProgress, selectedFolderId]);
 
-  const handleClearSession = async () => {
+  const handleExportSelectedZip = useCallback(async () => {
+    const client = workerRef.current;
+    const ids = Array.from(checkedIds);
+    if (!client || ids.length === 0) return;
+    setIsExportingBatch(true);
+    try {
+      const { filename, bytes } = await client.exportSelectedZip(ids, true, handleProgress);
+      triggerBlobDownload(bytes, 'application/zip', filename);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setWarnings((prev) => [...prev, msg]);
+    } finally {
+      setIsExportingBatch(false);
+      setProgressText(null);
+    }
+  }, [checkedIds, handleProgress]);
+
+  const handleExportAudit = useCallback(
+    async (format: 'csv' | 'json') => {
+      const client = workerRef.current;
+      const ids = Array.from(checkedIds);
+      if (!client || ids.length === 0) return;
+      setIsExportingBatch(true);
+      try {
+        const { filename, mimeType, bytes } = await client.exportAuditReport(
+          ids,
+          format,
+          handleProgress,
+        );
+        triggerBlobDownload(bytes, mimeType, filename);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setWarnings((prev) => [...prev, msg]);
+      } finally {
+        setIsExportingBatch(false);
+        setProgressText(null);
+      }
+    },
+    [checkedIds, handleProgress],
+  );
+
+  const handlePrintSelected = useCallback(async () => {
+    const client = workerRef.current;
+    const ids = Array.from(checkedIds);
+    if (!client || ids.length === 0) return;
+    setIsExportingBatch(true);
+    const details: MessageDetail[] = [];
+    try {
+      for (let i = 0; i < ids.length; i += 1) {
+        setProgressText(`Preparing messages for PDF (${i + 1}/${ids.length})…`);
+        try {
+          const detail = await client.getMessageDetail(ids[i]);
+          details.push(detail);
+        } catch {
+          // Skip unavailable item
+        }
+      }
+      if (details.length > 0) {
+        setBatchPrintDetails(details);
+        const onAfterPrint = () => {
+          setBatchPrintDetails(null);
+          window.removeEventListener('afterprint', onAfterPrint);
+        };
+        window.addEventListener('afterprint', onAfterPrint);
+        requestAnimationFrame(() => {
+          setTimeout(() => {
+            window.print();
+          }, 80);
+        });
+      }
+    } finally {
+      setIsExportingBatch(false);
+      setProgressText(null);
+    }
+  }, [checkedIds]);
+
+  const handleClearSession = useCallback(async () => {
     cancelActiveStream();
+    cancelAttachmentScan();
     revokeAllActiveObjectUrls();
 
     await workerRef.current?.resetSession();
@@ -488,10 +893,20 @@ export default function App() {
     setSelectedMessageId(null);
     setActiveDetail(null);
     setFilter(DEFAULT_FILTER);
+    setStarredIds(new Set());
+    setCheckedIds(new Set());
+    lastCheckedIdRef.current = null;
+    setThreadMode(false);
+    setWorkspaceMode('messages');
+    setIndexedAttachments([]);
+    setPreviewOpen(false);
+    setPreviewAttachment(null);
+    setCommandPaletteOpen(false);
+    setBatchPrintDetails(null);
     setSortAnnouncement('');
     setWarnings([]);
     setProgressText(null);
-  };
+  }, [cancelActiveStream, cancelAttachmentScan, revokeAllActiveObjectUrls]);
 
   const handleTriggerInstall = useCallback(() => {
     void promptNativeInstall();
@@ -501,6 +916,335 @@ export default function App() {
     () => findFolderName(folders, selectedFolderId),
     [folders, selectedFolderId],
   );
+
+  const allFlatFolders = useMemo(() => flattenFolders(folders), [folders]);
+
+  // Global keyboard shortcuts (Cmd/Ctrl+K, /, ?, t, a, s, x, e, 1-4, g->i)
+  useEffect(() => {
+    if (archives.length === 0) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteShortcuts(false);
+        setCommandPaletteOpen((v) => !v);
+        return;
+      }
+
+      if (document.querySelector('dialog[open]')) return;
+
+      const target = e.target as HTMLElement | null;
+      const isTextInput =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        target?.isContentEditable;
+      if (isTextInput || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const key = e.key;
+      const now = Date.now();
+
+      if (key === 'i' && now - lastKeyGRef.current < 900) {
+        lastKeyGRef.current = 0;
+        e.preventDefault();
+        const inbox = allFlatFolders.find((f) => f.kind === 'inbox');
+        if (inbox) {
+          setWorkspaceMode('messages');
+          streamFolder(inbox.id);
+        }
+        return;
+      }
+
+      if (key === 'g') {
+        lastKeyGRef.current = now;
+        return;
+      }
+      lastKeyGRef.current = 0;
+
+      if (key === '/') {
+        e.preventDefault();
+        if (workspaceMode !== 'messages') setWorkspaceMode('messages');
+        setSearchFocusSeq((n) => n + 1);
+      } else if (key === '?') {
+        e.preventDefault();
+        setCommandPaletteShortcuts(true);
+        setCommandPaletteOpen(true);
+      } else if (key === 't') {
+        e.preventDefault();
+        setThreadMode((v) => !v);
+      } else if (key === 'a') {
+        e.preventDefault();
+        handleWorkspaceModeChange(workspaceMode === 'attachments' ? 'messages' : 'attachments');
+      } else if (key === 's' && selectedMessageId) {
+        e.preventDefault();
+        handleToggleStar(selectedMessageId);
+      } else if (key === 'x' && selectedMessageId) {
+        e.preventDefault();
+        handleToggleCheck(selectedMessageId, false);
+      } else if (key === 'e' && selectedMessageId) {
+        e.preventDefault();
+        void handleExportEml(selectedMessageId);
+      } else if (key === '1' || key === '2' || key === '3' || key === '4') {
+        e.preventDefault();
+        const tabMap: Record<string, ReadingViewTab> = {
+          '1': 'html',
+          '2': 'text',
+          '3': 'security',
+          '4': 'raw',
+        };
+        setRequestedTab((prev) => ({ tab: tabMap[key], seq: (prev?.seq ?? 0) + 1 }));
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    allFlatFolders,
+    archives.length,
+    handleExportEml,
+    handleToggleCheck,
+    handleToggleStar,
+    handleWorkspaceModeChange,
+    selectedMessageId,
+    streamFolder,
+    workspaceMode,
+  ]);
+
+  const commandPaletteItems = useMemo<CommandPaletteItem[]>(() => {
+    const items: CommandPaletteItem[] = [
+      {
+        id: 'act-threads',
+        group: 'Actions',
+        label: threadMode ? 'Disable conversation threads' : 'Enable conversation threads',
+        hint: 'Group replies by RFC Message-ID & subject',
+        shortcut: 't',
+        keywords: 'conversation thread group',
+        onSelect: () => setThreadMode((v) => !v),
+      },
+      {
+        id: 'act-attachments',
+        group: 'Actions',
+        label: workspaceMode === 'attachments' ? 'Return to message list' : 'Open Attachment Browser',
+        hint: 'Browse, filter and preview all files across folders',
+        shortcut: 'a',
+        keywords: 'attachments files pdf browser',
+        onSelect: () =>
+          handleWorkspaceModeChange(workspaceMode === 'attachments' ? 'messages' : 'attachments'),
+      },
+      {
+        id: 'act-body-search',
+        group: 'Actions',
+        label: filter.searchBodies ? 'Disable full-body search' : 'Enable streaming full-body search',
+        hint: 'Search inside message bodies without keeping them in RAM',
+        keywords: 'body fulltext search',
+        onSelect: () => {
+          setWorkspaceMode('messages');
+          handleFilterChange({ searchBodies: !filter.searchBodies });
+        },
+      },
+      {
+        id: 'act-sort',
+        group: 'Actions',
+        label: sortOrder === 'desc' ? 'Sort oldest first' : 'Sort newest first',
+        keywords: 'sort chronological date order',
+        onSelect: handleToggleSortOrder,
+      },
+      {
+        id: 'act-security-tab',
+        group: 'Actions',
+        label: 'Inspect Security & Phishing analysis',
+        hint: 'SPF/DKIM/DMARC, SMTP hops & extracted links',
+        shortcut: '3',
+        keywords: 'security phishing spf dkim dmarc headers',
+        onSelect: () =>
+          setRequestedTab((prev) => ({ tab: 'security', seq: (prev?.seq ?? 0) + 1 })),
+      },
+      {
+        id: 'act-export-eml',
+        group: 'Actions',
+        label: 'Export current message (.eml)',
+        shortcut: 'e',
+        keywords: 'download eml export',
+        onSelect: () => {
+          if (selectedMessageId) void handleExportEml(selectedMessageId);
+        },
+      },
+      {
+        id: 'act-export-folder',
+        group: 'Actions',
+        label: `Export folder "${selectedFolderName}" (.zip)`,
+        keywords: 'zip archive export folder',
+        onSelect: () => void handleExportFolderZip(),
+      },
+      ...(checkedIds.size > 0
+        ? [
+            {
+              id: 'act-audit-csv',
+              group: 'Actions' as const,
+              label: `Export ${checkedIds.size} selected as Audit CSV (SHA-256)`,
+              keywords: 'audit csv ediscovery sha256',
+              onSelect: () => void handleExportAudit('csv'),
+            },
+            {
+              id: 'act-audit-json',
+              group: 'Actions' as const,
+              label: `Export ${checkedIds.size} selected as Audit JSON (SHA-256)`,
+              keywords: 'audit json ediscovery sha256',
+              onSelect: () => void handleExportAudit('json'),
+            },
+          ]
+        : []),
+      {
+        id: 'act-theme',
+        group: 'Actions',
+        label: `Cycle color theme (current: ${colorScheme})`,
+        keywords: 'dark light system theme appearance',
+        onSelect: () => {
+          const next: ColorSchemePreference =
+            colorScheme === 'system' ? 'light' : colorScheme === 'light' ? 'dark' : 'system';
+          handleColorSchemeChange(next);
+        },
+      },
+      {
+        id: 'act-clear',
+        group: 'Actions',
+        label: 'Unload files & purge memory',
+        hint: 'Terminates worker and releases all Blob URLs',
+        keywords: 'clear reset unload close',
+        onSelect: () => void handleClearSession(),
+      },
+      // Quick filters
+      {
+        id: 'flt-att',
+        group: 'Quick Filters',
+        label: 'Filter: Has attachments',
+        hint: 'has:attachment',
+        keywords: 'attachment file',
+        onSelect: () => {
+          setWorkspaceMode('messages');
+          handleFilterChange({ hasAttachmentsOnly: true });
+        },
+      },
+      {
+        id: 'flt-pdf',
+        group: 'Quick Filters',
+        label: 'Filter: PDF attachments (all folders)',
+        hint: 'ext:pdf',
+        keywords: 'pdf document invoice',
+        onSelect: () => {
+          setWorkspaceMode('messages');
+          handleFilterChange({ query: 'ext:pdf', scope: 'archive' });
+        },
+      },
+      {
+        id: 'flt-starred',
+        group: 'Quick Filters',
+        label: `Filter: Starred messages (${starredIds.size})`,
+        hint: 'is:starred',
+        keywords: 'starred bookmark favorite',
+        onSelect: () => {
+          setWorkspaceMode('messages');
+          handleFilterChange({ starredOnly: true, scope: 'archive' });
+        },
+      },
+      {
+        id: 'flt-unread',
+        group: 'Quick Filters',
+        label: 'Filter: Unread messages',
+        hint: 'is:unread',
+        keywords: 'unread new',
+        onSelect: () => {
+          setWorkspaceMode('messages');
+          handleFilterChange({ query: 'is:unread' });
+        },
+      },
+      {
+        id: 'flt-calendar',
+        group: 'Quick Filters',
+        label: 'Filter: Calendar events (all folders)',
+        hint: 'type:calendar',
+        keywords: 'calendar meeting appointment ics',
+        onSelect: () => {
+          setWorkspaceMode('messages');
+          handleFilterChange({ query: 'type:calendar', scope: 'archive' });
+        },
+      },
+      {
+        id: 'flt-contacts',
+        group: 'Quick Filters',
+        label: 'Filter: Contacts (all folders)',
+        hint: 'type:contact',
+        keywords: 'contact vcard vcf address book',
+        onSelect: () => {
+          setWorkspaceMode('messages');
+          handleFilterChange({ query: 'type:contact', scope: 'archive' });
+        },
+      },
+      {
+        id: 'flt-tasks',
+        group: 'Quick Filters',
+        label: 'Filter: Tasks (all folders)',
+        hint: 'type:task',
+        keywords: 'task todo',
+        onSelect: () => {
+          setWorkspaceMode('messages');
+          handleFilterChange({ query: 'type:task', scope: 'archive' });
+        },
+      },
+      {
+        id: 'flt-reset',
+        group: 'Quick Filters',
+        label: 'Clear all active search filters',
+        keywords: 'reset clear filter',
+        onSelect: () => {
+          setWorkspaceMode('messages');
+          handleFilterChange({
+            query: '',
+            dateFrom: '',
+            dateTo: '',
+            hasAttachmentsOnly: false,
+            starredOnly: false,
+            searchBodies: false,
+            scope: 'folder',
+          });
+        },
+      },
+      // Jump to folders
+      ...allFlatFolders.map((f) => ({
+        id: `fld-${f.id}`,
+        group: 'Folders' as const,
+        label: f.name,
+        hint: `${f.path} · ${f.totalCount.toLocaleString()} items`,
+        keywords: f.path,
+        onSelect: () => {
+          setWorkspaceMode('messages');
+          streamFolder(f.id);
+        },
+      })),
+    ];
+
+    return items;
+  }, [
+    allFlatFolders,
+    checkedIds.size,
+    colorScheme,
+    filter.searchBodies,
+    handleClearSession,
+    handleColorSchemeChange,
+    handleExportAudit,
+    handleExportEml,
+    handleExportFolderZip,
+    handleFilterChange,
+    handleToggleSortOrder,
+    handleWorkspaceModeChange,
+    selectedFolderName,
+    selectedMessageId,
+    sortOrder,
+    starredIds.size,
+    streamFolder,
+    threadMode,
+    workspaceMode,
+  ]);
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -515,6 +1259,10 @@ export default function App() {
         onAddFiles={handleFilesSelected}
         onClearSession={handleClearSession}
         onTriggerInstall={handleTriggerInstall}
+        onOpenCommandPalette={() => {
+          setCommandPaletteShortcuts(false);
+          setCommandPaletteOpen(true);
+        }}
       />
 
       {archives.length === 0 ? (
@@ -531,8 +1279,19 @@ export default function App() {
           selectedFolderId={selectedFolderId}
           selectedFolderName={selectedFolderName}
           messages={messages}
+          threads={threads}
+          threadMode={threadMode}
+          activeThreadMessages={activeThreadMessages}
+          highlightTerms={parsedQuery.highlightTerms}
           selectedMessageId={selectedMessageId}
           activeDetail={activeDetail}
+          starredIds={starredIds}
+          checkedIds={checkedIds}
+          workspaceMode={workspaceMode}
+          attachmentScope={attachmentScope}
+          indexedAttachments={indexedAttachments}
+          isScanningAttachments={isScanningAttachments}
+          attachmentScanProgress={attachmentScanProgress}
           filter={filter}
           sortOrder={sortOrder}
           sortAnnouncement={sortAnnouncement}
@@ -541,19 +1300,98 @@ export default function App() {
           scanProgress={scanProgress}
           isMessageLoading={isMessageLoading}
           isExportingZip={isExportingZip}
+          isExportingBatch={isExportingBatch}
+          hideReadingPaneOnPrint={Boolean(batchPrintDetails)}
+          requestedTab={requestedTab}
+          searchFocusSeq={searchFocusSeq}
           progressText={progressText}
           warnings={warnings}
           onDismissWarnings={() => setWarnings([])}
           onSelectFolder={streamFolder}
           onSelectMessage={handleUserSelectMessage}
+          onLoadThreadMessage={handleLoadThreadMessage}
+          onToggleStar={handleToggleStar}
+          onToggleCheck={handleToggleCheck}
+          onSelectAllChecked={handleSelectAllChecked}
+          onClearChecked={handleClearChecked}
+          onToggleThreadMode={() => setThreadMode((v) => !v)}
+          onWorkspaceModeChange={handleWorkspaceModeChange}
+          onAttachmentScopeChange={handleAttachmentScopeChange}
+          onCancelAttachmentScan={cancelAttachmentScan}
+          onRescanAttachments={() => startAttachmentScan(attachmentScope, selectedFolderId || '')}
+          onPreviewAttachmentItem={handlePreviewAttachmentItem}
+          onPreviewIndexedAttachment={handlePreviewIndexedAttachment}
+          onDownloadIndexedAttachment={handleDownloadIndexedAttachment}
+          onOpenAttachmentSourceMessage={handleOpenAttachmentSourceMessage}
+          onDownloadSelectedAttachmentsZip={handleDownloadSelectedAttachmentsZip}
           onFilterChange={handleFilterChange}
           onToggleSortOrder={handleToggleSortOrder}
           onCancelScan={cancelActiveStream}
           onExportEml={handleExportEml}
           onExportFolderZip={handleExportFolderZip}
+          onExportSelectedZip={handleExportSelectedZip}
+          onExportAudit={handleExportAudit}
+          onPrintSelected={handlePrintSelected}
           registerObjectUrls={registerObjectUrls}
           revokeObjectUrls={revokeObjectUrls}
         />
+      )}
+
+      {/* Inline Attachment Preview Modal */}
+      <AttachmentPreviewDialog
+        attachment={previewAttachment}
+        open={previewOpen}
+        isLoading={previewLoading}
+        error={previewError}
+        theme={effectiveTheme}
+        onClose={() => {
+          setPreviewOpen(false);
+          setPreviewAttachment(null);
+          setPreviewError(null);
+        }}
+        onParseEmbedded={handleParseEmbeddedFile}
+        onImportEmbeddedFile={handleImportEmbeddedFile}
+      />
+
+      {/* Command Palette & Keyboard Shortcuts Modal */}
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        items={commandPaletteItems}
+        initialShowShortcuts={commandPaletteShortcuts}
+      />
+
+      {/* Batch PDF Print View (visible only during window.print() when multiple messages selected) */}
+      {batchPrintDetails && batchPrintDetails.length > 0 && (
+        <div className="hidden print:block">
+          {batchPrintDetails.map((detail) => (
+            <article key={detail.id} className="print-batch-item text-black">
+              <h1 className="text-base font-bold">{detail.subject || '(No Subject)'}</h1>
+              <div className="mt-1 space-y-0.5 text-xs">
+                <div>
+                  <strong>Date:</strong> {formatFullDate(detail.date)}
+                </div>
+                <div>
+                  <strong>From:</strong> {formatEmailAddress(detail.from)}
+                </div>
+                {detail.to.length > 0 && (
+                  <div>
+                    <strong>To:</strong> {detail.to.map(formatEmailAddress).join(', ')}
+                  </div>
+                )}
+                {detail.attachments.length > 0 && (
+                  <div>
+                    <strong>Attachments:</strong>{' '}
+                    {detail.attachments.map((a) => a.filename).join(', ')}
+                  </div>
+                )}
+              </div>
+              <pre className="mt-3 whitespace-pre-wrap break-words font-sans text-xs leading-relaxed">
+                {detail.textBody || '(Empty message body)'}
+              </pre>
+            </article>
+          ))}
+        </div>
       )}
     </div>
   );

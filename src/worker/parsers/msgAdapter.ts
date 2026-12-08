@@ -15,6 +15,7 @@ import {
   parseDateSafe,
   stripHtmlToText,
 } from './helpers';
+import { classifyMessageClass } from './pstAdapter';
 
 export interface ParsedMsgRecord {
   summary: MessageSummary;
@@ -94,21 +95,54 @@ function buildMsgMapiProperties(data: FieldsData): MapiPropertyItem[] {
   return items;
 }
 
-export async function parseMsgFile(
-  file: File,
-  archiveId: string,
-  folderId: string,
-): Promise<ParsedMsgRecord> {
-  const arrayBuffer = await file.arrayBuffer();
+function getMsgRawStringProp(data: FieldsData, prefixHex4: string): string {
+  const lower = prefixHex4.toLowerCase();
+  for (const prop of data.rawProps ?? []) {
+    if (prop.propertyTag?.toLowerCase().startsWith(lower) && typeof prop.value === 'string') {
+      const trimmed = prop.value.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return '';
+}
+
+function extractRfcHeader(headers: string, headerName: string): string {
+  if (!headers) return '';
+  const unfolded = headers.replace(/\r?\n[ \t]+/g, ' ');
+  const re = new RegExp(`^${headerName}:\\s*(.+)$`, 'im');
+  const m = unfolded.match(re);
+  return m ? m[1].trim() : '';
+}
+
+function parseReferencesHeader(raw: string): string[] | undefined {
+  if (!raw.trim()) return undefined;
+  const ids = raw.match(/<[^>]+>/g);
+  if (ids && ids.length > 0) return ids;
+  const parts = raw.split(/\s+/).filter(Boolean);
+  return parts.length > 0 ? parts : undefined;
+}
+
+function parseMsgArrayBuffer(
+  arrayBuffer: ArrayBuffer,
+  meta: {
+    id: string;
+    archiveId: string;
+    folderId: string;
+    folderPath: string;
+    filename: string;
+    size: number;
+    lastModified: number;
+  },
+): ParsedMsgRecord {
   const reader = new MsgReader(arrayBuffer);
   reader.parserConfig = { includeRawProps: true };
   const data = reader.getFileData();
 
   if (data.error) {
-    throw new Error(`Failed to parse MSG file "${file.name}": ${data.error}`);
+    throw new Error(`Failed to parse MSG file "${meta.filename}": ${data.error}`);
   }
 
-  const msgId = `${archiveId}:msg:0`;
+  const msgId = meta.id;
   const senderAddress = (
     data.senderSmtpAddress ||
     data.sentRepresentingSmtpAddress ||
@@ -119,16 +153,28 @@ export async function parseMsgFile(
     decodeMimeWords((data.senderName || '').trim()) || senderAddress || 'Unknown Sender';
   const { to, cc, bcc } = mapMsgRecipients(data.recipients);
   const { iso, timestamp } = parseDateSafe(
-    data.messageDeliveryTime ?? data.clientSubmitTime ?? data.creationTime ?? file.lastModified,
+    data.messageDeliveryTime ?? data.clientSubmitTime ?? data.creationTime ?? meta.lastModified,
   );
 
   const htmlBody = decodeHtmlField(data);
   const textBody = (data.body || '').trim() || (htmlBody ? stripHtmlToText(htmlBody) : '');
   const subject =
     decodeMimeWords((data.subject || '').trim()) ||
-    file.name.replace(/\.msg$/i, '') ||
+    meta.filename.replace(/\.msg$/i, '') ||
     '(No Subject)';
   const toSummary = formatToSummary(to);
+
+  const rawClass = getMsgRawStringProp(data, '001a');
+  const itemKind = classifyMessageClass(rawClass);
+  const rawTopic = getMsgRawStringProp(data, '0070');
+  const headersRaw = data.headers || '';
+  const messageIdHeader =
+    getMsgRawStringProp(data, '1035') || extractRfcHeader(headersRaw, 'Message-ID') || undefined;
+  const inReplyTo =
+    getMsgRawStringProp(data, '1042') || extractRfcHeader(headersRaw, 'In-Reply-To') || undefined;
+  const rawRefs =
+    getMsgRawStringProp(data, '1039') || extractRfcHeader(headersRaw, 'References');
+  const references = parseReferencesHeader(rawRefs);
 
   const attachments: AttachmentItem[] = [];
   const rawAtts = data.attachments ?? [];
@@ -160,10 +206,11 @@ export async function parseMsgFile(
 
   const summary: MessageSummary = {
     id: msgId,
-    folderId,
-    folderPath: 'Imported Messages',
-    archiveId,
+    folderId: meta.folderId,
+    folderPath: meta.folderPath,
+    archiveId: meta.archiveId,
     format: 'msg',
+    itemKind,
     subject,
     senderName,
     senderAddress,
@@ -173,7 +220,11 @@ export async function parseMsgFile(
     snippet: buildSnippet(textBody, htmlBody),
     hasAttachments: attachments.length > 0,
     isRead: true,
-    size: file.size,
+    size: meta.size,
+    conversationTopic: rawTopic ? decodeMimeWords(rawTopic) : subject,
+    messageIdHeader,
+    inReplyTo,
+    references,
   };
 
   const detail: MessageDetail = {
@@ -182,10 +233,10 @@ export async function parseMsgFile(
     to,
     cc,
     bcc,
-    headersRaw: data.headers || '',
+    headersRaw,
     htmlBody: htmlBody || undefined,
     textBody: textBody || undefined,
-    rawSource: data.headers || undefined,
+    rawSource: headersRaw || undefined,
     mapiProperties: buildMsgMapiProperties(data),
     attachments,
   };
@@ -193,4 +244,40 @@ export async function parseMsgFile(
   const searchText = `${subject}\n${senderName}\n${senderAddress}\n${toSummary}\n${textBody.slice(0, 20000)}`.toLowerCase();
 
   return { summary, detail, searchText };
+}
+
+export async function parseMsgFile(
+  file: File,
+  archiveId: string,
+  folderId: string,
+): Promise<ParsedMsgRecord> {
+  const arrayBuffer = await file.arrayBuffer();
+  return parseMsgArrayBuffer(arrayBuffer, {
+    id: `${archiveId}:msg:0`,
+    archiveId,
+    folderId,
+    folderPath: 'Imported Messages',
+    filename: file.name,
+    size: file.size,
+    lastModified: file.lastModified,
+  });
+}
+
+export async function parseMsgBytes(
+  bytes: Uint8Array,
+  filename: string,
+  id: string,
+): Promise<MessageDetail> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const parsed = parseMsgArrayBuffer(copy.buffer, {
+    id,
+    archiveId: 'embedded',
+    folderId: 'embedded',
+    folderPath: 'Embedded Message',
+    filename,
+    size: bytes.byteLength,
+    lastModified: Date.now(),
+  });
+  return parsed.detail;
 }

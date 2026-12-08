@@ -2,11 +2,16 @@ import type { IPSTAttachment, IPSTMessage, IPSTRecipient } from '@hiraokahyperto
 import type {
   ArchiveFormat,
   AttachmentItem,
+  CalendarEventInfo,
+  ContactInfo,
   EmailAddress,
   FolderNode,
+  IndexedAttachmentItem,
+  ItemKind,
   MapiPropertyItem,
   MessageDetail,
   MessageSummary,
+  TaskInfo,
 } from '../../types/mail';
 import {
   decodeMimeWords,
@@ -73,6 +78,9 @@ const HEADER_KEYS = new Set<number>([
   0x0e08, // PR_MESSAGE_SIZE
   0x0e1b, // PR_HASATTACH
   0x0e1d, // PR_NORMALIZED_SUBJECT
+  0x1035, // PidTagInternetMessageId
+  0x1039, // PidTagInternetReferences
+  0x1042, // PidTagInReplyToId
   0x3001, // PR_DISPLAY_NAME
   0x3007, // PR_CREATION_TIME
   0x3008, // PR_LAST_MODIFICATION_TIME
@@ -144,6 +152,28 @@ function findFirstNonEmpty(nodes: FolderNode[]): string | null {
   return null;
 }
 
+export function classifyMessageClass(rawClass: string): ItemKind {
+  const cls = (rawClass || '').trim().toLowerCase();
+  if (cls.startsWith('ipm.appointment') || cls.startsWith('ipm.schedule.meeting')) {
+    return 'calendar';
+  }
+  if (cls.startsWith('ipm.contact') || cls.startsWith('ipm.distlist')) {
+    return 'contact';
+  }
+  if (cls.startsWith('ipm.task')) {
+    return 'task';
+  }
+  return 'mail';
+}
+
+function parseReferencesList(raw: string): string[] | undefined {
+  if (!raw.trim()) return undefined;
+  const ids = raw.match(/<[^>]+>/g);
+  if (ids && ids.length > 0) return ids;
+  const parts = raw.split(/\s+/).filter(Boolean);
+  return parts.length > 0 ? parts : undefined;
+}
+
 function buildSummaryFromProps(
   props: Map<number, unknown>,
   meta: {
@@ -155,6 +185,7 @@ function buildSummaryFromProps(
     format: ArchiveFormat;
   },
 ): MessageSummary {
+  const itemKind = classifyMessageClass(getStr(props, 0x001a));
   const rawSubject =
     decodeMimeWords(
       cleanSubjectPrefix(getStr(props, 0x0037)) ||
@@ -169,7 +200,7 @@ function buildSummaryFromProps(
   const senderName =
     decodeMimeWords(getStr(props, 0x0c1a) || getStr(props, 0x0042)) ||
     senderAddress ||
-    'Unknown Sender';
+    (itemKind === 'contact' ? rawSubject : 'Unknown Sender');
 
   const deliveryTime = props.get(0x0e06);
   const submitTime = props.get(0x0039);
@@ -186,6 +217,10 @@ function buildSummaryFromProps(
   const isRead = (flags & 0x01) !== 0;
   const hasAttachments = getBool(props, 0x0e1b);
   const sizeVal = getNum(props, 0x0e08);
+  const conversationTopic = decodeMimeWords(getStr(props, 0x0070)) || undefined;
+  const messageIdHeader = getStr(props, 0x1035) || undefined;
+  const inReplyTo = getStr(props, 0x1042) || undefined;
+  const references = parseReferencesList(getStr(props, 0x1039));
 
   return {
     id: `${meta.archiveId}:pst:${meta.folderNid}:${meta.msgNid}`,
@@ -193,6 +228,7 @@ function buildSummaryFromProps(
     folderPath: meta.folderPath,
     archiveId: meta.archiveId,
     format: meta.format,
+    itemKind,
     subject: rawSubject,
     senderName,
     senderAddress,
@@ -203,6 +239,10 @@ function buildSummaryFromProps(
     hasAttachments,
     isRead,
     size: sizeVal > 0 ? sizeVal : undefined,
+    conversationTopic,
+    messageIdHeader,
+    inReplyTo,
+    references,
   };
 }
 
@@ -815,8 +855,246 @@ async function extractAttachments(
   return result;
 }
 
+const ATTACH_META_KEYS = new Set<number>([
+  0x0e20, // PR_ATTACH_SIZE
+  0x3704, // PR_ATTACH_FILENAME
+  0x3705, // PR_ATTACH_METHOD
+  0x3707, // PR_ATTACH_LONG_FILENAME
+  0x370e, // PR_ATTACH_MIME_TAG
+  0x3712, // PR_ATTACH_CONTENT_ID
+  0x67f2, // PidTagLtpRowId
+  0x7ffe, // PR_ATTACHMENT_HIDDEN
+]);
+
 /**
- * Loads full HTML/plain-text body, MAPI properties, recipients, and attachments
+ * Reads ONLY attachment filenames, sizes, and MIME metadata for a PST message without
+ * decoding `0x3701` binary payloads so global attachment scans & `ext:` searches stay fast
+ * with flat RAM usage even on 40 GB+ archives.
+ */
+export async function listPstMessageAttachmentsMeta(
+  session: PstArchiveSession,
+  summary: MessageSummary,
+): Promise<IndexedAttachmentItem[]> {
+  const parsed = parsePstMessageId(summary.id);
+  if (!parsed) return [];
+  const entry = await session.engine.lookupNode(parsed.msgNid);
+  if (!entry) return [];
+
+  const msgSub = session.engine.createSubNodeHandle(
+    entry.nid,
+    entry.bidData,
+    entry.bidSub,
+    `attScan(${parsed.msgNid})`,
+  );
+  const attTableSub = await msgSub.getChildBy(0x671);
+  if (!attTableSub) return [];
+
+  const out: IndexedAttachmentItem[] = [];
+  let rowIdx = 0;
+
+  await session.engine.streamTableRows(
+    attTableSub,
+    ATTACH_META_KEYS,
+    100,
+    async (rows) => {
+      for (const rowMap of rows) {
+        const idx = rowIdx;
+        rowIdx += 1;
+
+        const ltpRowId = rowMap.get(0x67f2);
+        let props = rowMap;
+        const hasNameInRow = Boolean(rowMap.get(0x3707) || rowMap.get(0x3704));
+        if (!hasNameInRow && typeof ltpRowId === 'number' && ltpRowId > 0) {
+          const attSub = await msgSub.getChildBy(ltpRowId);
+          if (attSub) {
+            const pcProps = await session.engine.readProperties(attSub, ATTACH_META_KEYS);
+            props = new Map(rowMap);
+            for (const p of pcProps) {
+              if (!props.has(p.key)) props.set(p.key, p.value);
+            }
+          }
+        }
+
+        const rawName = (
+          getStr(props, 0x3707) ||
+          getStr(props, 0x3704) ||
+          `attachment-${idx + 1}.bin`
+        ).trim();
+        const contentId = normalizeCidValue(getStr(props, 0x3712));
+        const mimeType = getStr(props, 0x370e) || guessMimeTypeFromFilename(rawName);
+        const size = Math.max(0, getNum(props, 0x0e20));
+        const isInline = Boolean(contentId) || getBool(props, 0x7ffe);
+
+        out.push({
+          id: `${summary.id}:att:${idx}`,
+          messageId: summary.id,
+          attachmentIndex: idx,
+          filename: rawName,
+          mimeType,
+          size,
+          isInline,
+          messageSubject: summary.subject,
+          senderName: summary.senderName,
+          senderAddress: summary.senderAddress,
+          date: summary.date,
+          timestamp: summary.timestamp,
+          folderId: summary.folderId,
+          folderPath: summary.folderPath,
+        });
+      }
+    },
+  );
+
+  return out;
+}
+
+export async function loadPstSingleAttachment(
+  session: PstArchiveSession,
+  messageId: string,
+  attachmentIndex: number,
+): Promise<AttachmentItem | null> {
+  const detail = await loadPstMessageDetail(session, messageId);
+  if (!detail) return null;
+  return detail.attachments[attachmentIndex] ?? null;
+}
+
+function getNamedPropValue(
+  session: PstArchiveSession,
+  msg: IPSTMessage,
+  lid: number,
+  guidIdx: number,
+): unknown {
+  const propId = session.engine.getNamedPropertyId(lid, guidIdx);
+  if (!propId) return undefined;
+  return msg.getProperty(propId)?.value;
+}
+
+function extractCalendarEvent(
+  session: PstArchiveSession,
+  msg: IPSTMessage,
+  senderName: string,
+): CalendarEventInfo {
+  const startRaw = getNamedPropValue(session, msg, 0x820d, 4);
+  const endRaw = getNamedPropValue(session, msg, 0x820e, 4);
+  const locRaw = getNamedPropValue(session, msg, 0x8208, 4);
+  const allDayRaw = getNamedPropValue(session, msg, 0x8215, 4);
+  const busyRaw = getNamedPropValue(session, msg, 0x8205, 4);
+  const recurRaw = getNamedPropValue(session, msg, 0x8232, 4);
+
+  const busyLabels: Record<number, string> = {
+    0: 'Free',
+    1: 'Tentative',
+    2: 'Busy',
+    3: 'Out of Office',
+    4: 'Working Elsewhere',
+  };
+
+  return {
+    startDate: parseDateSafe(startRaw instanceof Date ? startRaw : null).iso,
+    endDate: parseDateSafe(endRaw instanceof Date ? endRaw : null).iso,
+    location: typeof locRaw === 'string' ? locRaw.trim() : '',
+    allDay: Boolean(allDayRaw),
+    organizer: senderName,
+    recurrence: typeof recurRaw === 'string' && recurRaw.trim() ? recurRaw.trim() : undefined,
+    busyStatus: typeof busyRaw === 'number' ? busyLabels[busyRaw] : undefined,
+  };
+}
+
+function extractContactInfo(
+  session: PstArchiveSession,
+  msg: IPSTMessage,
+  fallbackName: string,
+): ContactInfo {
+  const strProp = (key: number): string => {
+    const val = msg.getProperty(key)?.value;
+    return typeof val === 'string' ? val.trim() : '';
+  };
+  const namedStr = (lid: number, guidIdx: number): string => {
+    const val = getNamedPropValue(session, msg, lid, guidIdx);
+    return typeof val === 'string' ? val.trim() : '';
+  };
+
+  const emails = Array.from(
+    new Set(
+      [
+        namedStr(0x8083, 2),
+        namedStr(0x8084, 2),
+        namedStr(0x8093, 2),
+        namedStr(0x80a3, 2),
+      ].filter((e) => e.includes('@')),
+    ),
+  );
+
+  const phones: Array<{ label: string; number: string }> = [];
+  const pushPhone = (label: string, key: number) => {
+    const num = strProp(key);
+    if (num) phones.push({ label, number: num });
+  };
+  pushPhone('Mobile', 0x3a1c);
+  pushPhone('Business', 0x3a08);
+  pushPhone('Home', 0x3a09);
+  pushPhone('Direct', 0x3a1d);
+
+  const givenName = strProp(0x3a06);
+  const surname = strProp(0x3a11);
+  const displayName =
+    strProp(0x3001) || `${givenName} ${surname}`.trim() || fallbackName || 'Contact';
+
+  const postal =
+    namedStr(0x801a, 2) ||
+    [strProp(0x3a29), strProp(0x3a2a), strProp(0x3a27), strProp(0x3a26)]
+      .filter(Boolean)
+      .join(', ');
+
+  return {
+    displayName,
+    givenName,
+    surname,
+    company: strProp(0x3a16),
+    jobTitle: strProp(0x3a17),
+    department: strProp(0x3a18),
+    emails,
+    phones,
+    website: strProp(0x3a51),
+    address: postal,
+  };
+}
+
+function extractTaskInfo(session: PstArchiveSession, msg: IPSTMessage): TaskInfo {
+  const statusRaw = getNamedPropValue(session, msg, 0x8101, 10);
+  const pctRaw = getNamedPropValue(session, msg, 0x8102, 10);
+  const startRaw = getNamedPropValue(session, msg, 0x8104, 10);
+  const dueRaw = getNamedPropValue(session, msg, 0x8105, 10);
+  const completeRaw = getNamedPropValue(session, msg, 0x811c, 10);
+  const ownerRaw = getNamedPropValue(session, msg, 0x811f, 10);
+
+  const statusLabels: Record<number, string> = {
+    0: 'Not Started',
+    1: 'In Progress',
+    2: 'Complete',
+    3: 'Waiting',
+    4: 'Deferred',
+  };
+
+  const pct =
+    typeof pctRaw === 'number' && Number.isFinite(pctRaw)
+      ? Math.round(pctRaw <= 1 ? pctRaw * 100 : pctRaw)
+      : completeRaw
+        ? 100
+        : 0;
+
+  return {
+    status: typeof statusRaw === 'number' ? (statusLabels[statusRaw] ?? 'Open') : 'Open',
+    percentComplete: Math.max(0, Math.min(100, pct)),
+    startDate: parseDateSafe(startRaw instanceof Date ? startRaw : null).iso,
+    dueDate: parseDateSafe(dueRaw instanceof Date ? dueRaw : null).iso,
+    complete: Boolean(completeRaw) || statusRaw === 2,
+    owner: typeof ownerRaw === 'string' ? ownerRaw.trim() : '',
+  };
+}
+
+/**
+ * Loads full HTML/plain-text body, MAPI properties, recipients, PIM metadata, and attachments
  * ONLY when an individual email is clicked or exported.
  */
 export async function loadPstMessageDetail(
@@ -835,6 +1113,9 @@ export async function loadPstMessageDetail(
     msg.getRecipients().catch(() => [] as IPSTRecipient[]),
     msg.getAttachments().catch(() => [] as IPSTAttachment[]),
   ]);
+
+  const msgClassRaw = msg.getProperty(0x001a)?.value;
+  const itemKind = classifyMessageClass(typeof msgClassRaw === 'string' ? msgClassRaw : '');
 
   const { to, cc, bcc } = mapRecipients(recipients, msg);
   const senderAddress = extractBestSenderEmail(msg);
@@ -860,6 +1141,17 @@ export async function loadPstMessageDetail(
   );
   const subject = decodeMimeWords((msg.subject || msg.displayName || '').trim()) || '(No Subject)';
 
+  const rawTopic = msg.getProperty(0x0070)?.value;
+  const rawMsgId = msg.getProperty(0x1035)?.value;
+  const rawInReplyTo = msg.getProperty(0x1042)?.value;
+  const rawRefs = msg.getProperty(0x1039)?.value;
+
+  const calendarEvent =
+    itemKind === 'calendar' ? extractCalendarEvent(session, msg, senderName) : undefined;
+  const contactInfo =
+    itemKind === 'contact' ? extractContactInfo(session, msg, subject) : undefined;
+  const taskInfo = itemKind === 'task' ? extractTaskInfo(session, msg) : undefined;
+
   const mapiProperties: MapiPropertyItem[] = msg
     .getAllProperties()
     .map((p) => toMapiPropertyItem(p.key, p.type, p.value));
@@ -870,9 +1162,13 @@ export async function loadPstMessageDetail(
     folderPath,
     archiveId: session.archiveId,
     format: session.format,
+    itemKind,
     subject,
-    senderName,
-    senderAddress,
+    senderName: itemKind === 'contact' && contactInfo ? contactInfo.displayName : senderName,
+    senderAddress:
+      itemKind === 'contact' && contactInfo && contactInfo.emails[0]
+        ? contactInfo.emails[0]
+        : senderAddress,
     toSummary: decodeMimeWords(msg.displayTo || msg.receivedByName || ''),
     date: iso,
     timestamp,
@@ -880,6 +1176,10 @@ export async function loadPstMessageDetail(
     hasAttachments: msg.hasAttachments || attachments.length > 0,
     isRead: msg.isRead,
     size: msg.messageSize?.toNumber?.() ?? undefined,
+    conversationTopic: typeof rawTopic === 'string' && rawTopic.trim() ? decodeMimeWords(rawTopic.trim()) : undefined,
+    messageIdHeader: typeof rawMsgId === 'string' && rawMsgId.trim() ? rawMsgId.trim() : undefined,
+    inReplyTo: typeof rawInReplyTo === 'string' && rawInReplyTo.trim() ? rawInReplyTo.trim() : undefined,
+    references: typeof rawRefs === 'string' ? parseReferencesList(rawRefs) : undefined,
     from: { name: senderName, address: senderAddress },
     to,
     cc,
@@ -890,5 +1190,8 @@ export async function loadPstMessageDetail(
     rawSource: msg.transportMessageHeaders || undefined,
     mapiProperties,
     attachments,
+    calendarEvent,
+    contactInfo,
+    taskInfo,
   };
 }

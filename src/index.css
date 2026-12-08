@@ -227,6 +227,43 @@ dialog.pb-dialog {
   box-shadow: 0 20px 50px rgb(0 0 0 / 0.28);
 }
 
+dialog.pb-dialog.pb-dialog-wide {
+  max-width: min(56rem, calc(100vw - 2rem));
+}
+
+/* Search highlight styling (CSS Custom Highlight API + <mark> fallback) */
+::highlight(search-results) {
+  background-color: #fde047;
+  color: #111113;
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 2px;
+}
+
+mark.pb-search-mark {
+  background-color: #fde047;
+  color: #111113;
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 2px;
+  padding: 0 1px;
+  border-radius: 2px;
+}
+
+/* Accessible tab indicator via ::after (no layout shift) */
+.pb-tab {
+  position: relative;
+}
+
+.pb-tab[aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  height: 2px;
+  background-color: var(--pb-text-primary);
+}
+
 dialog.pb-dialog:modal {
   overscroll-behavior: contain;
 }
@@ -277,5 +314,19 @@ dialog.pb-dialog::backdrop {
     height: auto !important;
     min-height: 500px !important;
     overflow: visible !important;
+  }
+
+  .print-batch-item {
+    break-after: page;
+    page-break-after: always;
+    padding-bottom: 1.5rem;
+    margin-bottom: 1.5rem;
+    border-bottom: 1px solid #d4d4d8;
+  }
+
+  .print-batch-item:last-child {
+    break-after: auto;
+    page-break-after: auto;
+    border-bottom: none;
   }
 }

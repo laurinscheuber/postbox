@@ -7,6 +7,7 @@ interface ModalDialogProps {
   titleId: string;
   title: string;
   subtitle?: string;
+  size?: 'default' | 'wide';
   children: ReactNode;
   footer?: ReactNode;
 }
@@ -21,6 +22,7 @@ export function ModalDialog({
   titleId,
   title,
   subtitle,
+  size = 'default',
   children,
   footer,
 }: ModalDialogProps) {
@@ -87,7 +89,7 @@ export function ModalDialog({
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      className="pb-dialog no-print"
+      className={`pb-dialog no-print ${size === 'wide' ? 'pb-dialog-wide' : ''}`}
       {...({ closedby: 'any' } as Record<string, string>)}
     >
       <div className="p-5">

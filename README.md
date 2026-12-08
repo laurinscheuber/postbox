@@ -12,11 +12,16 @@
 - **XSS & Privacy Protection:**
   - Sanitizes HTML email bodies with `DOMPurify` and renders inside `<iframe sandbox="allow-same-origin">`.
   - Resolves inline `cid:` attachments locally via `Blob` URLs while blocking external `http://` / `https://` images and tracking pixels by default (with a user-togglable banner).
-- **Three-Pane Mail Client:**
+- **Three-Pane Mail Client & Power Tools:**
   - **Folder Tree:** Collapsible folder hierarchy with unread/total counts, folder search filter, and a virtual `Imported Messages` bucket for standalone `.msg`/`.eml` drops.
-  - **Virtualized Message List:** Fixed-height DOM virtualization smoothly handles 100,000+ messages with streamed 500-header batching, **Current Folder** / **All Folders** search scope toggle, folder path badges, streaming **"Search inside email bodies"** with live progress & Cancel, date-range and attachment filters, keyboard navigation (`Up`/`Down`, `Esc`), and folder `.zip` export.
-  - **Reading Pane:** Full header inspection + expandable raw internet headers, one-click attachment downloads & **Download All as ZIP**, **HTML / Plain Text / Raw Source & MAPI Properties** tabs, **Print / Save as PDF**, and **Export as .eml**.
-- **Self-Contained & Air-Gapped Bundle:** All fonts (`@fontsource-variable/inter`, `@fontsource-variable/jetbrains-mono`) and icons (`lucide-react`) are bundled locally—zero external CDNs or analytics.
+  - **Virtualized Message List & Conversation Threads:** Fixed-height DOM virtualization smoothly handles 100,000+ messages with streamed 500-header batching, chronological sort toggle, optional **Conversation Thread grouping** (RFC `Message-ID`/`References` + Outlook `ConversationTopic` / `Re:`/`AW:`/`WG:`/`Fwd:`), multi-select checkboxes (`Shift+Click` range select), and star bookmarks.
+  - **Power Search Operators & Hit Highlighting:** Search across Current Folder or All Folders using `from:`, `to:`, `subject:`, `folder:`, `has:attachment`, `ext:pdf`, `filename:`, `type:mail|calendar|contact|task`, `after:YYYY-MM-DD`, `before:YYYY-MM-DD`, `is:unread|read|starred`, `"quoted phrases"`, and `-negation`, plus streaming full-body search with live progress & Cancel and live match highlighting in both list rows and the reading pane.
+  - **Inline Attachment Preview & Global Attachment Browser:** Stream-scan all attachments across a folder or entire archive without holding binary payloads in RAM; preview PDFs locally on `<canvas>` via bundled `pdfjs-dist`, images (including SVG safely via `<img>`), CSV/TSV tables, JSON/text/code, and embedded `.eml`/`.msg` messages (with 1-click import into workspace).
+  - **PST Calendar, Contacts & Tasks (`.ics` / `.vcf`):** Structured metadata cards for `IPM.Appointment`, `IPM.Contact`, and `IPM.Task` items with 1-click RFC 5545 `.ics` and vCard 3.0 `.vcf` export.
+  - **Header & Phishing Analysis (`Security` Tab):** Local SPF/DKIM/DMARC verdict parsing, `Reply-To`/`Return-Path` domain mismatch alerts, chronological SMTP `Received` relay hops with transit delays, and extracted links auditing (display-text spoofing, numeric IP URLs, Punycode `xn--`).
+  - **Audit / eDiscovery Export & Batch Print:** Export selected messages as `.zip` (with `.eml` files + `audit-manifest.csv`), UTF-8 BOM CSV, or JSON metadata reports with Web Crypto `SHA-256` hashes per message, or print/save selected messages as PDF.
+  - **Command Palette (`⌘K` / `Ctrl+K`) & Keyboard Shortcuts:** Instant jump to folders, quick filters, and actions alongside Vim/Gmail-style navigation (`j`/`k`/`↑`/`↓`, `/`, `s`, `x`, `t`, `a`, `e`, `1`–`4`, `g`→`i`, `?`).
+- **Offline PWA & Self-Contained Bundle:** Installable on desktop and mobile with an offline same-origin app-shell service worker, desktop OS file handler associations, and locally bundled fonts (`@fontsource-variable/inter`, `@fontsource-variable/jetbrains-mono`), icons (`lucide-react`), and PDF renderer (`pdfjs-dist`).
 
 ## Zero-Upload Security & CSP Architecture
 
