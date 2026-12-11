@@ -4,14 +4,23 @@ import { classifyAttachmentPreview } from '../components/AttachmentPreviewDialog
 import type { MessageDetail, MessageSummary } from '../types/mail';
 import { buildAuditCsv, buildAuditJson, computeSha256Hex } from '../utils/auditExport';
 import { analyzeMessageSecurity } from '../utils/headerForensics';
-import { applyDomSearchHighlights, splitHighlightSegments } from '../utils/highlightText';
+import {
+  applyDomSearchHighlights,
+  buildFoldedMatchSnippet,
+  splitHighlightSegments,
+} from '../utils/highlightText';
 import { serializeCalendarToIcs, serializeContactToVcf } from '../utils/icsVcfSerializer';
 import {
   evaluateMessageHeaderFilter,
+  extractQueryOperatorTokens,
+  folderPathCouldMatchQuery,
   matchesAttachmentFilenames,
   matchesBodyTerms,
+  matchesClauseBody,
   parseSearchQuery,
+  removeTokenFromQuery,
 } from '../utils/searchQuery';
+import { sortMessages } from '../utils/sortMessages';
 import { groupMessagesIntoThreads, normalizeSubjectTopic } from '../utils/threadMessages';
 import { classifyMessageClass } from '../worker/parsers/pstAdapter';
 
@@ -65,7 +74,8 @@ describe('Power Search Operators & Highlighting', () => {
     expect(q.isStarred).toBe(true);
     expect(q.itemKinds).toEqual(['mail']);
     expect(q.excludedTerms).toEqual(['spam']);
-    expect(q.textTerms).toEqual(['prüfbericht']);
+    expect(q.textTerms).toEqual(['prufbericht']);
+    expect(q.highlightTerms).toContain('Prüfbericht');
     expect(q.afterTs).not.toBeNull();
     expect(q.beforeTs).not.toBeNull();
 
@@ -120,13 +130,153 @@ describe('Power Search Operators & Highlighting', () => {
     expect(segs.filter((s) => s.highlighted).map((s) => s.text)).toEqual(['Quartal', 'Zürich']);
 
     const div = document.createElement('div');
-    div.textContent = 'Prüfbericht für Zürich und Bern';
-    const { count, cleanup } = applyDomSearchHighlights(div, document, window, ['Zürich', 'Bern']);
-    expect(count).toBe(2);
-    expect(div.querySelectorAll('mark.pb-search-mark').length).toBe(2);
-    cleanup();
+    div.textContent = 'Prüfbericht für Zürich und Bern an der Bahnhofstraße';
+    const ctrl = applyDomSearchHighlights(div, document, window, ['Zuerich', 'strasse']);
+    expect(ctrl.count).toBe(2);
+    const marks = div.querySelectorAll('mark.pb-search-mark');
+    expect(marks.length).toBe(2);
+    expect(marks[0].textContent).toBe('Zürich');
+    expect(marks[1].textContent).toBe('straße');
+
+    ctrl.focusMatch(0);
+    expect(marks[0].classList.contains('pb-search-mark-active')).toBe(true);
+    ctrl.focusMatch(1);
+    expect(marks[0].classList.contains('pb-search-mark-active')).toBe(false);
+    expect(marks[1].classList.contains('pb-search-mark-active')).toBe(true);
+
+    ctrl.cleanup();
     expect(div.querySelectorAll('mark.pb-search-mark').length).toBe(0);
-    expect(div.textContent).toBe('Prüfbericht für Zürich und Bern');
+    expect(div.textContent).toBe('Prüfbericht für Zürich und Bern an der Bahnhofstraße');
+  });
+
+  it('matches German umlauts/digraphs, OR groups, flexible dates, sizes, and combined subject+body queries', () => {
+    const msg = makeSummary({
+      id: 'm-de',
+      subject: 'Rechnung für Zürich — Bahnhofstraße 10',
+      senderName: 'Anna Müller',
+      senderAddress: 'anna.mueller@example.ch',
+      snippet: 'Kurzinfo',
+      size: 6 * 1024 * 1024,
+      date: '2026-05-15T10:30:00.000Z',
+      timestamp: Date.parse('2026-05-15T10:30:00.000Z'),
+    });
+
+    // Umlaut & digraph tolerance (mueller -> Müller, zuerich -> Zürich, strasse -> straße)
+    const umlautQ = parseSearchQuery('from:muller zuerich bahnhofstrasse larger:5mb after:2026-05');
+    const umlautEval = evaluateMessageHeaderFilter(msg, umlautQ, {
+      hasAttachmentsOnly: false,
+      fromTs: null,
+      toTs: null,
+    });
+    expect(umlautEval.passesPreFilter).toBe(true);
+    expect(umlautEval.matchesHeaderText).toBe(true);
+
+    // Boolean OR binds free-text alternatives tightly while preserving shared operators
+    const orQ = parseSearchQuery('offerte OR rechnung ext:docx|pdf');
+    expect(orQ.clauses).toHaveLength(1);
+    expect(
+      evaluateMessageHeaderFilter(msg, orQ, {
+        hasAttachmentsOnly: false,
+        fromTs: null,
+        toTs: null,
+      }).matchesHeaderText,
+    ).toBe(true);
+    expect(matchesAttachmentFilenames(['beleg.pdf'], orQ)).toBe(true);
+    expect(matchesAttachmentFilenames(['photo.png'], orQ)).toBe(false);
+
+    // Heterogeneous operator OR splits into independent top-level clauses
+    const heteroOrQ = parseSearchQuery('from:someoneelse OR to:scheuber');
+    expect(heteroOrQ.clauses).toHaveLength(2);
+    expect(
+      evaluateMessageHeaderFilter(msg, heteroOrQ, {
+        hasAttachmentsOnly: false,
+        fromTs: null,
+        toTs: null,
+      }).matchesHeaderText,
+    ).toBe(true);
+
+    // Combined subject + body query: "rechnung" in subject, "geheimwort" only in body
+    const splitQ = parseSearchQuery('rechnung geheimwort');
+    const splitEval = evaluateMessageHeaderFilter(msg, splitQ, {
+      hasAttachmentsOnly: false,
+      fromTs: null,
+      toTs: null,
+    });
+    expect(splitEval.passesPreFilter).toBe(true);
+    expect(splitEval.matchesHeaderText).toBe(false);
+    expect(splitEval.needsBodyCheck).toBe(true);
+    expect(splitEval.candidateClauses[0].missingTextTerms.flat().map((t) => t.raw)).toEqual([
+      'geheimwort',
+    ]);
+    const bodyHit = matchesClauseBody(
+      'Der Text enthält das Geheimwort für die Prüfung.',
+      splitEval.candidateClauses[0],
+    );
+    expect(bodyHit.matched).toBe(true);
+    expect(buildFoldedMatchSnippet('Hallo aus Zürich, Geheimwort hier!', ['geheimwort'])).toContain(
+      'Geheimwort',
+    );
+
+    // Explicit body: operator triggers requiresBodySearch automatically
+    const explicitBodyQ = parseSearchQuery('body:vertragsnummer');
+    expect(explicitBodyQ.requiresBodySearch).toBe(true);
+
+    // Folder pruning & relative date filtering
+    const folderQ = parseSearchQuery('folder:inbox -folder:trash newer_than:30d', Date.parse('2026-06-01T00:00:00.000Z'));
+    expect(folderPathCouldMatchQuery('Archive / Inbox', folderQ)).toBe(true);
+    expect(folderPathCouldMatchQuery('Archive / Trash', folderQ)).toBe(false);
+    expect(
+      evaluateMessageHeaderFilter(msg, folderQ, {
+        hasAttachmentsOnly: false,
+        fromTs: null,
+        toTs: null,
+      }).passesPreFilter,
+    ).toBe(true);
+
+    // Active operator chip extraction & removal
+    const ops = extractQueryOperatorTokens('from:mueller ext:pdf "Q4 report" larger:5mb');
+    expect(ops.map((o) => o.rawToken)).toEqual(['from:mueller', 'ext:pdf', 'larger:5mb']);
+    expect(removeTokenFromQuery('from:mueller ext:pdf "Q4 report"', 'ext:pdf')).toBe(
+      'from:mueller "Q4 report"',
+    );
+  });
+
+  it('ranks exact subject matches above sender/snippet matches in relevance sort', () => {
+    const q = parseSearchQuery('Quartalsbericht');
+    const exactSubject = makeSummary({
+      id: 'm-exact',
+      subject: 'Quartalsbericht',
+      senderName: 'Other',
+      snippet: 'Details inside',
+      timestamp: Date.parse('2025-01-01T00:00:00.000Z'),
+    });
+    const snippetOnly = makeSummary({
+      id: 'm-snippet',
+      subject: 'Weekly Update',
+      senderName: 'Other',
+      snippet: 'See attached Quartalsbericht soon',
+      timestamp: Date.parse('2026-05-20T00:00:00.000Z'),
+    });
+
+    const e1 = evaluateMessageHeaderFilter(exactSubject, q, {
+      hasAttachmentsOnly: false,
+      fromTs: null,
+      toTs: null,
+    });
+    const e2 = evaluateMessageHeaderFilter(snippetOnly, q, {
+      hasAttachmentsOnly: false,
+      fromTs: null,
+      toTs: null,
+    });
+
+    const ranked = sortMessages(
+      [
+        { ...snippetOnly, searchScore: e2.score },
+        { ...exactSubject, searchScore: e1.score },
+      ],
+      'relevance',
+    );
+    expect(ranked.map((m) => m.id)).toEqual(['m-exact', 'm-snippet']);
   });
 });
 

@@ -45,7 +45,10 @@ import {
   triggerBlobDownload,
 } from '../utils/formatters';
 import { analyzeMessageSecurity, type AuthVerdict } from '../utils/headerForensics';
-import { applyDomSearchHighlights } from '../utils/highlightText';
+import {
+  applyDomSearchHighlights,
+  type SearchHighlightController,
+} from '../utils/highlightText';
 import { serializeCalendarToIcs, serializeContactToVcf } from '../utils/icsVcfSerializer';
 import { sanitizeEmailHtml } from '../utils/sanitizeEmailHtml';
 import { isAttachmentPreviewable } from './AttachmentPreviewDialog';
@@ -183,14 +186,16 @@ export function ReadingPane({
   const [isZippingAtts, setIsZippingAtts] = useState(false);
   const [iframeHeight, setIframeHeight] = useState<number>(480);
   const [highlightCount, setHighlightCount] = useState(0);
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
   const [showThreadPanel, setShowThreadPanel] = useState(true);
   const [expandedThreadDetails, setExpandedThreadDetails] = useState<Record<string, MessageDetail>>({});
   const [loadingThreadIds, setLoadingThreadIds] = useState<Record<string, boolean>>({});
 
+  const readingPaneRef = useRef<HTMLElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const plainTextRef = useRef<HTMLPreElement>(null);
   const tabButtonRefs = useRef<Partial<Record<ReadingViewTab, HTMLButtonElement | null>>>({});
-  const iframeHighlightCleanupRef = useRef<(() => void) | null>(null);
+  const highlightControllerRef = useRef<SearchHighlightController | null>(null);
 
   useEffect(() => {
     setActiveTab('html');
@@ -199,6 +204,7 @@ export function ReadingPane({
     setMapiFilter('');
     setIframeHeight(480);
     setHighlightCount(0);
+    setActiveMatchIndex(0);
   }, [message?.id]);
 
   // Reset cached expanded thread previews only when the thread group changes
@@ -245,19 +251,24 @@ export function ReadingPane({
   }, [sanitized, registerObjectUrls, revokeObjectUrls]);
 
   const applyIframeHighlights = useCallback(() => {
-    iframeHighlightCleanupRef.current?.();
-    iframeHighlightCleanupRef.current = null;
+    highlightControllerRef.current?.cleanup();
+    highlightControllerRef.current = null;
     const iframe = iframeRef.current;
     if (!iframe || activeTab !== 'html') return;
     try {
       const doc = iframe.contentDocument;
       const win = iframe.contentWindow;
       if (!doc?.body || !win) return;
-      const { count, cleanup } = applyDomSearchHighlights(doc.body, doc, win, highlightTerms);
-      iframeHighlightCleanupRef.current = cleanup;
-      setHighlightCount(count);
+      const controller = applyDomSearchHighlights(doc.body, doc, win, highlightTerms);
+      highlightControllerRef.current = controller;
+      setHighlightCount(controller.count);
+      setActiveMatchIndex(0);
+      if (controller.count > 0) {
+        controller.focusMatch(0);
+      }
     } catch {
       setHighlightCount(0);
+      setActiveMatchIndex(0);
     }
   }, [activeTab, highlightTerms]);
 
@@ -267,23 +278,60 @@ export function ReadingPane({
       applyIframeHighlights();
     }
     return () => {
-      iframeHighlightCleanupRef.current?.();
-      iframeHighlightCleanupRef.current = null;
+      if (activeTab === 'html') {
+        highlightControllerRef.current?.cleanup();
+        highlightControllerRef.current = null;
+      }
     };
   }, [activeTab, applyIframeHighlights, sanitized?.srcDoc]);
 
   // Apply highlights inside Plain Text view
   useEffect(() => {
     if (activeTab !== 'text' || !plainTextRef.current) return;
-    const { count, cleanup } = applyDomSearchHighlights(
+    highlightControllerRef.current?.cleanup();
+    const controller = applyDomSearchHighlights(
       plainTextRef.current,
       document,
       window,
       highlightTerms,
     );
-    setHighlightCount(count);
-    return cleanup;
+    highlightControllerRef.current = controller;
+    setHighlightCount(controller.count);
+    setActiveMatchIndex(0);
+    if (controller.count > 0) {
+      controller.focusMatch(0);
+    }
+    return () => {
+      controller.cleanup();
+      if (highlightControllerRef.current === controller) {
+        highlightControllerRef.current = null;
+      }
+    };
   }, [activeTab, message?.id, message?.textBody, highlightTerms]);
+
+  const handleJumpMatch = useCallback(
+    (delta: number) => {
+      const ctrl = highlightControllerRef.current;
+      const pane = readingPaneRef.current;
+      if (!ctrl || ctrl.count === 0) return;
+
+      const nextIdx = (activeMatchIndex + delta + ctrl.count) % ctrl.count;
+      setActiveMatchIndex(nextIdx);
+      const rect = ctrl.focusMatch(nextIdx);
+      if (!rect || !pane) return;
+
+      const paneRect = pane.getBoundingClientRect();
+      if (activeTab === 'html' && iframeRef.current) {
+        const iframeRect = iframeRef.current.getBoundingClientRect();
+        const targetTop = pane.scrollTop + (iframeRect.top - paneRect.top) + rect.top - paneRect.height / 3;
+        pane.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+      } else {
+        const targetTop = pane.scrollTop + (rect.top - paneRect.top) - paneRect.height / 3;
+        pane.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+      }
+    },
+    [activeMatchIndex, activeTab],
+  );
 
   const syncIframeHeight = () => {
     const iframe = iframeRef.current;
@@ -461,6 +509,7 @@ export function ReadingPane({
 
   return (
     <section
+      ref={readingPaneRef}
       className={`print-reading-pane workspace-pane pb-safe-bottom flex min-w-0 flex-1 flex-col overflow-y-auto ${className}`}
       style={{ backgroundColor: 'var(--pb-bg-surface)' }}
       aria-label="Reading pane"
@@ -1149,16 +1198,44 @@ export function ReadingPane({
         </div>
 
         {highlightTerms.length > 0 && (activeTab === 'html' || activeTab === 'text') && highlightCount > 0 && (
-          <span
-            className="font-mono-code shrink-0 rounded border px-1.5 py-0.5 text-[10px] tabular-nums"
-            style={{
-              borderColor: 'var(--pb-warn-border)',
-              backgroundColor: 'var(--pb-warn-bg)',
-              color: 'var(--pb-warn-text)',
-            }}
-          >
-            {highlightCount} {highlightCount === 1 ? 'match' : 'matches'}
-          </span>
+          <div className="flex shrink-0 items-center gap-1">
+            <span
+              className="font-mono-code rounded border px-1.5 py-0.5 text-[10px] tabular-nums"
+              style={{
+                borderColor: 'var(--pb-warn-border)',
+                backgroundColor: 'var(--pb-warn-bg)',
+                color: 'var(--pb-warn-text)',
+              }}
+            >
+              {activeMatchIndex + 1} / {highlightCount}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleJumpMatch(-1)}
+              aria-label="Previous search match"
+              title="Previous match"
+              className="pb-hover inline-flex h-6 w-6 items-center justify-center rounded border"
+              style={{
+                borderColor: 'var(--pb-border)',
+                color: 'var(--pb-text-secondary)',
+              }}
+            >
+              <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleJumpMatch(1)}
+              aria-label="Next search match"
+              title="Next match"
+              className="pb-hover inline-flex h-6 w-6 items-center justify-center rounded border"
+              style={{
+                borderColor: 'var(--pb-border)',
+                color: 'var(--pb-text-secondary)',
+              }}
+            >
+              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
         )}
       </div>
 

@@ -319,6 +319,13 @@ export function sanitizeEmailHtml(
       text-decoration-thickness: 2px;
       text-underline-offset: 2px;
     }
+    ::highlight(search-active) {
+      background-color: #fb923c;
+      color: #111113;
+      text-decoration: underline;
+      text-decoration-thickness: 2px;
+      text-underline-offset: 2px;
+    }
     mark.pb-search-mark {
       background-color: ${isDark ? '#fef08a' : '#fde047'};
       color: #111113;
@@ -327,6 +334,11 @@ export function sanitizeEmailHtml(
       text-underline-offset: 2px;
       padding: 0 1px;
       border-radius: 2px;
+    }
+    mark.pb-search-mark-active {
+      background-color: #fb923c;
+      color: #111113;
+      outline: 2px solid #ea580c;
     }
     @media print {
       html, body {

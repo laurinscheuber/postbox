@@ -3,6 +3,7 @@ import JSZip from 'jszip';
 import type {
   AttachmentItem,
   EmailAddress,
+  FolderKind,
   FolderNode,
   IndexedAttachmentItem,
   LoadedArchiveInfo,
@@ -20,11 +21,14 @@ import {
   type AuditMessageRow,
 } from '../utils/auditExport';
 import { sanitizeExportFilename, serializeMessageToEml } from '../utils/emlSerializer';
+import { buildFoldedMatchSnippet } from '../utils/highlightText';
 import {
   evaluateMessageHeaderFilter,
-  matchesAttachmentFilenames,
-  matchesBodyTerms,
+  folderPathCouldMatchQuery,
+  matchesClauseAttachments,
+  matchesClauseBody,
   parseSearchQuery,
+  type ClauseEvaluation,
 } from '../utils/searchQuery';
 import { sortMessages } from '../utils/sortMessages';
 import {
@@ -232,27 +236,6 @@ async function resolveSingleAttachment(
   return null;
 }
 
-function buildMatchSnippet(text: string, terms: readonly string[]): string {
-  if (!text || terms.length === 0) return '';
-  const lower = text.toLowerCase();
-  let bestIdx = -1;
-  let bestLen = 0;
-  for (const t of terms) {
-    if (!t) continue;
-    const idx = lower.indexOf(t);
-    if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
-      bestIdx = idx;
-      bestLen = t.length;
-    }
-  }
-  if (bestIdx === -1) return '';
-  const start = Math.max(0, bestIdx - 45);
-  const end = Math.min(text.length, bestIdx + bestLen + 95);
-  const prefix = start > 0 ? '…' : '';
-  const suffix = end < text.length ? '…' : '';
-  return `${prefix}${text.slice(start, end).replace(/\s+/g, ' ').trim()}${suffix}`;
-}
-
 function formatAddressList(list: readonly EmailAddress[]): string {
   return list
     .map((a) => (a.name && a.address ? `${a.name} <${a.address}>` : a.address || a.name))
@@ -401,6 +384,33 @@ function getFolderPathForId(folderId: string): string {
   return pstSessions.get(ref.archiveId)?.foldersById.get(folderId)?.node.path ?? '';
 }
 
+function getFolderKindPriority(folderId: string, activeFolderId: string): number {
+  if (folderId === activeFolderId) return 0;
+  if (folderId === VIRTUAL_IMPORTED_FOLDER_ID) return 2;
+  const ref = folderToArchive.get(folderId);
+  if (!ref) return 4;
+  if (ref.kind === 'mbox') return 2;
+  const kind: FolderKind | undefined = pstSessions.get(ref.archiveId)?.foldersById.get(folderId)?.node.kind;
+  switch (kind) {
+    case 'inbox':
+      return 1;
+    case 'sent':
+      return 2;
+    case 'archive':
+    case 'custom':
+    case 'root':
+    case 'imported':
+      return 3;
+    case 'drafts':
+      return 4;
+    case 'trash':
+    case 'junk':
+      return 5;
+    default:
+      return 3;
+  }
+}
+
 function collectTargetFolderIds(scope: SearchScope, folderId: string): string[] {
   if (scope === 'folder') {
     return folderId ? [folderId] : [];
@@ -418,7 +428,10 @@ function collectTargetFolderIds(scope: SearchScope, folderId: string): string[] 
   for (const mbox of mboxSessions.values()) {
     ids.push(mbox.folderNode.id);
   }
-  return ids;
+
+  // Prioritize active folder -> Inbox -> Sent -> Custom/Archive -> Drafts -> Trash/Junk
+  // so relevant hits stream into the UI in milliseconds even on 40 GB+ PST archives.
+  return ids.toSorted((a, b) => getFolderKindPriority(a, folderId) - getFolderKindPriority(b, folderId));
 }
 
 function estimateTotalMessages(folderIds: readonly string[]): number {
@@ -438,19 +451,21 @@ function estimateTotalMessages(folderIds: readonly string[]): number {
   return total;
 }
 
+const BODY_SCAN_CONCURRENCY = 6;
+
 async function handleStreamingSearch(requestId: string, filter: SearchFilter): Promise<void> {
   const isCancelled = () => cancelledRequests.has(requestId);
   const parsedQuery = parseSearchQuery(filter.query);
+  const effectiveSearchBodies = filter.searchBodies || parsedQuery.requiresBodySearch;
   const fromTs = filter.dateFrom ? new Date(`${filter.dateFrom}T00:00:00`).getTime() : null;
   const toTs = filter.dateTo ? new Date(`${filter.dateTo}T23:59:59.999`).getTime() : null;
   const starredSet = filter.starredIds ? new Set(filter.starredIds) : undefined;
 
   let targetFolderIds = collectTargetFolderIds(filter.scope, filter.folderId);
-  if (parsedQuery.folderTerms.length > 0) {
-    targetFolderIds = targetFolderIds.filter((fId) => {
-      const pathLower = getFolderPathForId(fId).toLowerCase();
-      return parsedQuery.folderTerms.every((term) => pathLower.includes(term));
-    });
+  if (parsedQuery.clauses.some((c) => c.folderTerms.length > 0 || c.excludedFolderTerms.length > 0)) {
+    targetFolderIds = targetFolderIds.filter((fId) =>
+      folderPathCouldMatchQuery(getFolderPathForId(fId), parsedQuery),
+    );
   }
 
   const totalFolders = targetFolderIds.length;
@@ -459,83 +474,178 @@ async function handleStreamingSearch(requestId: string, filter: SearchFilter): P
   let scannedFolders = 0;
   let scannedMessages = 0;
 
+  const evaluateDeferredCandidate = async (
+    msg: MessageSummary,
+    clauses: ClauseEvaluation[],
+  ): Promise<MessageSummary | null> => {
+    let surviving = clauses;
+
+    // 1. Attachment filename / extension check (only when a clause requires it)
+    const anyNeedsAtt = surviving.some((ev) => ev.needsAttachmentCheck);
+    let matchedAttachmentFilename = false;
+    if (anyNeedsAtt) {
+      const attMeta = msg.hasAttachments ? await listMessageAttachmentsMeta(msg) : [];
+      const filenames = attMeta.map((a) => a.filename);
+      surviving = surviving.filter((ev) => {
+        if (!ev.needsAttachmentCheck) return true;
+        const ok = matchesClauseAttachments(filenames, ev.clause);
+        if (ok && filenames.length > 0) matchedAttachmentFilename = true;
+        return ok;
+      });
+      if (surviving.length === 0) return null;
+    }
+
+    // 2. Check if any surviving clause is already fully satisfied without reading body
+    let bestImmediate: ClauseEvaluation | null = null;
+    for (const ev of surviving) {
+      if (!ev.needsBodyCheck) {
+        if (!bestImmediate || ev.score > bestImmediate.score) {
+          bestImmediate = ev;
+        }
+      }
+    }
+    if (bestImmediate) {
+      return {
+        ...msg,
+        searchScore: bestImmediate.score + (matchedAttachmentFilename ? 25 : 0),
+        matchSource: bestImmediate.matchSource ?? (matchedAttachmentFilename ? 'attachment' : undefined),
+      };
+    }
+
+    // 3. Body check (only if searchBodies or explicit `body:` operator is active)
+    if (!effectiveSearchBodies) return null;
+    const bodyClauses = surviving.filter((ev) => ev.needsBodyCheck);
+    if (bodyClauses.length === 0) return null;
+
+    const bodyText = await readMessageBodyForSearch(msg);
+    if (!bodyText) return null;
+
+    let bestScore = -1;
+    let bestSource: MessageSummary['matchSource'] = 'body';
+    let snippetTerms: string[] = [];
+
+    for (const ev of bodyClauses) {
+      const bodyRes = matchesClauseBody(bodyText, ev);
+      if (!bodyRes.matched) continue;
+      const totalScore =
+        ev.score + bodyRes.bonusScore + (matchedAttachmentFilename ? 25 : 0);
+      if (totalScore > bestScore) {
+        bestScore = totalScore;
+        bestSource = ev.matchSource ?? 'body';
+        snippetTerms = [
+          ...ev.missingTextTerms.flatMap((g) => g.map((t) => t.raw)),
+          ...ev.clause.bodyTerms.map((t) => t.raw),
+          ...ev.clause.textTerms.flatMap((g) => g.map((t) => t.raw)),
+        ];
+      }
+    }
+
+    if (bestScore < 0) return null;
+    const hitSnippet = buildFoldedMatchSnippet(bodyText, snippetTerms);
+    return {
+      ...msg,
+      snippet: hitSnippet || msg.snippet,
+      searchScore: bestScore,
+      matchSource: bestSource,
+    };
+  };
+
   const processBatch = async (headers: MessageSummary[]) => {
     const matched: MessageSummary[] = [];
-    let expensiveReadsInTick = 0;
+    const deferred: Array<{ msg: MessageSummary; clauses: ClauseEvaluation[] }> = [];
 
     for (const msg of headers) {
       if (isCancelled()) break;
       scannedMessages += 1;
 
-      const { passesPreFilter, matchesHeaderText, needsAttachmentCheck } =
-        evaluateMessageHeaderFilter(msg, parsedQuery, {
-          hasAttachmentsOnly: filter.hasAttachmentsOnly,
-          fromTs,
-          toTs,
-          starredOnly: filter.starredOnly,
-          starredSet,
-        });
-      if (!passesPreFilter) continue;
+      const evalRes = evaluateMessageHeaderFilter(msg, parsedQuery, {
+        hasAttachmentsOnly: filter.hasAttachmentsOnly,
+        fromTs,
+        toTs,
+        starredOnly: filter.starredOnly,
+        starredSet,
+        minSizeBytes: filter.minSizeBytes,
+        itemKind: filter.itemKind,
+      });
+      if (!evalRes.passesPreFilter) continue;
 
-      if (needsAttachmentCheck) {
-        if (!msg.hasAttachments) continue;
-        const attMeta = await listMessageAttachmentsMeta(msg);
-        expensiveReadsInTick += 1;
-        const filenames = attMeta.map((a) => a.filename);
-        if (!matchesAttachmentFilenames(filenames, parsedQuery)) {
-          if (expensiveReadsInTick >= 25) {
-            expensiveReadsInTick = 0;
-            post({
-              type: 'SEARCH_RESULTS_BATCH',
-              requestId,
-              batch: matched.splice(0, matched.length),
-              scannedFolders,
-              totalFolders,
-              scannedMessages,
-              totalMessages: Math.max(totalMessagesEst, scannedMessages),
-              done: false,
-            });
-            await yieldTick();
-          }
-          continue;
+      // Fast path: matched completely in headers with no attachment/body checks required
+      const readyClauses = evalRes.candidateClauses.filter(
+        (ev) => ev.matchesHeaderText && !ev.needsAttachmentCheck,
+      );
+      if (readyClauses.length > 0) {
+        let best = readyClauses[0];
+        for (let i = 1; i < readyClauses.length; i += 1) {
+          if (readyClauses[i].score > best.score) best = readyClauses[i];
         }
-      }
-
-      if (matchesHeaderText) {
-        matched.push(msg);
+        matched.push({
+          ...msg,
+          searchScore: best.score,
+          matchSource: best.matchSource,
+        });
         continue;
       }
 
-      if (filter.searchBodies && parsedQuery.textTerms.length > 0) {
-        // Stream body check for this message and immediately let body string be GC'd
-        const bodyText = await readMessageBodyForSearch(msg);
-        expensiveReadsInTick += 1;
-        if (bodyText && matchesBodyTerms(bodyText.toLowerCase(), parsedQuery)) {
-          const hitSnippet = buildMatchSnippet(bodyText, parsedQuery.textTerms);
-          matched.push(hitSnippet ? { ...msg, snippet: hitSnippet } : msg);
-        }
-        if (expensiveReadsInTick >= 25) {
-          expensiveReadsInTick = 0;
-          post({
-            type: 'SEARCH_RESULTS_BATCH',
-            requestId,
-            batch: matched.splice(0, matched.length),
-            scannedFolders,
-            totalFolders,
-            scannedMessages,
-            totalMessages: Math.max(totalMessagesEst, scannedMessages),
-            done: false,
-          });
-          await yieldTick();
-        }
+      // Only enqueue deferred work if attachment check is needed OR body search is enabled
+      const actionableClauses = evalRes.candidateClauses.filter(
+        (ev) => ev.needsAttachmentCheck || (effectiveSearchBodies && ev.needsBodyCheck),
+      );
+      if (actionableClauses.length > 0) {
+        deferred.push({ msg, clauses: actionableClauses });
       }
     }
 
-    if (!isCancelled()) {
+    // Stream instant header hits immediately before performing slower disk body/attachment reads
+    if (!isCancelled() && matched.length > 0) {
       post({
         type: 'SEARCH_RESULTS_BATCH',
         requestId,
-        batch: matched,
+        batch: matched.splice(0, matched.length),
+        scannedFolders,
+        totalFolders,
+        scannedMessages,
+        totalMessages: Math.max(totalMessagesEst, scannedMessages),
+        done: false,
+      });
+    }
+
+    // Process deferred attachment / body inspections with bounded concurrency (6 parallel reads)
+    for (let i = 0; i < deferred.length; i += BODY_SCAN_CONCURRENCY * 3) {
+      if (isCancelled()) break;
+      const windowSlice = deferred.slice(i, i + BODY_SCAN_CONCURRENCY * 3);
+      const windowHits: MessageSummary[] = [];
+
+      for (let j = 0; j < windowSlice.length; j += BODY_SCAN_CONCURRENCY) {
+        if (isCancelled()) break;
+        const group = windowSlice.slice(j, j + BODY_SCAN_CONCURRENCY);
+        const results = await Promise.all(
+          group.map((item) => evaluateDeferredCandidate(item.msg, item.clauses)),
+        );
+        for (const r of results) {
+          if (r) windowHits.push(r);
+        }
+      }
+
+      if (!isCancelled()) {
+        post({
+          type: 'SEARCH_RESULTS_BATCH',
+          requestId,
+          batch: windowHits,
+          scannedFolders,
+          totalFolders,
+          scannedMessages,
+          totalMessages: Math.max(totalMessagesEst, scannedMessages),
+          done: false,
+        });
+        await yieldTick();
+      }
+    }
+
+    if (!isCancelled() && deferred.length === 0) {
+      post({
+        type: 'SEARCH_RESULTS_BATCH',
+        requestId,
+        batch: [],
         scannedFolders,
         totalFolders,
         scannedMessages,
@@ -563,10 +673,11 @@ async function handleStreamingSearch(requestId: string, filter: SearchFilter): P
       } else if (ref?.kind === 'pst') {
         const pst = pstSessions.get(ref.archiveId);
         if (pst) {
+          const folderTotal = pst.foldersById.get(fId)?.node.totalCount ?? 0;
           await streamPstFolderHeaders(pst, fId, {
             batchSize: 500,
-            // Avoid polluting headerCache during full-archive sweeps
-            useCache: filter.scope === 'folder',
+            // Warm bounded LRU cache (60k total headers max) for folders <= 12k rows so refinements are instant
+            useCache: filter.scope === 'folder' || folderTotal <= 12000,
             isCancelled,
             onBatch: async (batch) => {
               await processBatch(batch);

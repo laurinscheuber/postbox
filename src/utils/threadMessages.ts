@@ -130,7 +130,13 @@ export function groupMessagesIntoThreads(
     });
   }
 
-  return threads.toSorted((a, b) =>
-    compareMessagesByDate(a.latestMessage, b.latestMessage, order),
-  );
+  return threads.toSorted((a, b) => {
+    if (order === 'relevance') {
+      const aMax = Math.max(...a.messages.map((m) => m.searchScore ?? 0));
+      const bMax = Math.max(...b.messages.map((m) => m.searchScore ?? 0));
+      if (bMax !== aMax) return bMax - aMax;
+      return compareMessagesByDate(a.latestMessage, b.latestMessage, 'desc');
+    }
+    return compareMessagesByDate(a.latestMessage, b.latestMessage, order);
+  });
 }

@@ -6,6 +6,7 @@ import { DropzoneScreen } from './components/DropzoneScreen';
 import { MailWorkspace } from './components/MailWorkspace';
 import type { ListScanProgress } from './components/MessageList';
 import type { ReadingViewTab } from './components/ReadingPane';
+import type { SenderSuggestion } from './components/SearchBar';
 import { TopBar } from './components/TopBar';
 import type {
   AttachmentItem,
@@ -62,16 +63,37 @@ function flattenFolders(nodes: FolderNode[]): FolderNode[] {
   return out;
 }
 
+/**
+ * Default search scope is All Folders (`archive`), so typing any query searches across
+ * the entire archive immediately while allowing 1-click narrowing to the current folder.
+ */
 const DEFAULT_FILTER: SearchFilter = {
   folderId: '',
-  scope: 'folder',
+  scope: 'archive',
   searchBodies: false,
   query: '',
   dateFrom: '',
   dateTo: '',
   hasAttachmentsOnly: false,
   starredOnly: false,
+  minSizeBytes: 0,
+  itemKind: '',
 };
+
+function hasActiveSearchCriteria(f: SearchFilter): boolean {
+  return Boolean(
+    f.query.trim() ||
+      f.dateFrom ||
+      f.dateTo ||
+      f.hasAttachmentsOnly ||
+      f.starredOnly ||
+      (f.minSizeBytes && f.minSizeBytes > 0) ||
+      f.itemKind,
+  );
+}
+
+const MAX_TRACKED_SENDERS = 300;
+const MAX_RECENT_QUERIES = 6;
 
 export default function App() {
   const workerRef = useRef<MailWorkerClient | null>(null);
@@ -82,6 +104,8 @@ export default function App() {
   const selectedMessageIdRef = useRef<string | null>(null);
   const lastCheckedIdRef = useRef<string | null>(null);
   const lastKeyGRef = useRef<number>(0);
+  const userPinnedSortRef = useRef<boolean>(false);
+  const senderMapRef = useRef<Map<string, SenderSuggestion>>(new Map());
   const handleFilesSelectedRef = useRef<(files: File[]) => Promise<void>>(async () => {});
 
   if (!workerRef.current) {
@@ -109,12 +133,14 @@ export default function App() {
   const [sortAnnouncement, setSortAnnouncement] = useState('');
   const userSelectedDuringStreamRef = useRef(false);
 
-  // Power features state
+  // Power features state (in-memory only — cleared on tab close/unload)
   const [threadMode, setThreadMode] = useState(false);
   const [starredIds, setStarredIds] = useState<Set<string>>(() => new Set());
   const starredIdsRef = useRef<Set<string>>(starredIds);
   starredIdsRef.current = starredIds;
   const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
+  const [senderSuggestions, setSenderSuggestions] = useState<SenderSuggestion[]>([]);
+  const [recentQueries, setRecentQueries] = useState<string[]>([]);
 
   const [workspaceMode, setWorkspaceMode] = useState<'messages' | 'attachments'>('messages');
   const [attachmentScope, setAttachmentScope] = useState<SearchScope>('folder');
@@ -151,6 +177,7 @@ export default function App() {
 
   selectedMessageIdRef.current = selectedMessageId;
 
+  const isSearchActive = useMemo(() => hasActiveSearchCriteria(filter), [filter]);
   const parsedQuery = useMemo(() => parseSearchQuery(filter.query), [filter.query]);
 
   const threads = useMemo(
@@ -163,6 +190,42 @@ export default function App() {
     const match = threads.find((t) => t.messages.some((m) => m.id === selectedMessageId));
     return match && match.messages.length > 1 ? match.messages : undefined;
   }, [threadMode, threads, selectedMessageId]);
+
+  const recordSendersFromBatch = useCallback((batch: readonly MessageSummary[]) => {
+    const map = senderMapRef.current;
+    let mutated = false;
+    for (const msg of batch) {
+      const addr = (msg.senderAddress || '').trim().toLowerCase();
+      const name = (msg.senderName || '').trim();
+      const key = addr || name.toLowerCase();
+      if (!key || key === 'unknown sender') continue;
+      const existing = map.get(key);
+      if (existing) {
+        existing.count += 1;
+        if (!existing.name && name) existing.name = name;
+        mutated = true;
+      } else if (map.size < MAX_TRACKED_SENDERS) {
+        map.set(key, { name, address: addr, count: 1 });
+        mutated = true;
+      }
+    }
+    if (mutated) {
+      setSenderSuggestions(
+        Array.from(map.values())
+          .toSorted((a, b) => b.count - a.count)
+          .slice(0, 60),
+      );
+    }
+  }, []);
+
+  const rememberRecentQuery = useCallback((rawQuery: string) => {
+    const clean = rawQuery.trim();
+    if (clean.length < 2) return;
+    setRecentQueries((prev) => {
+      const deduped = prev.filter((q) => q.toLowerCase() !== clean.toLowerCase());
+      return [clean, ...deduped].slice(0, MAX_RECENT_QUERIES);
+    });
+  }, []);
 
   const revokeAllActiveObjectUrls = useCallback(() => {
     for (const url of activeObjectUrlsRef.current) {
@@ -362,6 +425,11 @@ export default function App() {
       cancelActiveStream();
       revokeAllActiveObjectUrls();
       userSelectedDuringStreamRef.current = false;
+      userPinnedSortRef.current = false;
+      if (sortOrderRef.current === 'relevance') {
+        sortOrderRef.current = 'desc';
+        setSortOrder('desc');
+      }
       setSortAnnouncement('');
       setCheckedIds(new Set());
       lastCheckedIdRef.current = null;
@@ -392,11 +460,13 @@ export default function App() {
         if (activeStreamRef.current?.requestId !== handle.requestId) return;
 
         if (update.batch.length > 0) {
+          recordSendersFromBatch(update.batch);
           accumulated.push(...update.batch);
           batchesSinceSort += 1;
 
+          const effectiveOrder = sortOrderRef.current === 'relevance' ? 'desc' : sortOrderRef.current;
           if (accumulated.length <= 15000 || batchesSinceSort >= 4 || update.done) {
-            accumulated = sortMessages(accumulated, sortOrderRef.current);
+            accumulated = sortMessages(accumulated, effectiveOrder);
             batchesSinceSort = 0;
             setMessages(accumulated);
           } else {
@@ -411,7 +481,9 @@ export default function App() {
 
         if (update.done) {
           if (batchesSinceSort > 0) {
-            accumulated = sortMessages(accumulated, sortOrderRef.current);
+            const effectiveOrder =
+              sortOrderRef.current === 'relevance' ? 'desc' : sortOrderRef.current;
+            accumulated = sortMessages(accumulated, effectiveOrder);
             batchesSinceSort = 0;
             setMessages(accumulated);
           }
@@ -450,6 +522,7 @@ export default function App() {
       attachmentScope,
       cancelActiveStream,
       handleSelectMessage,
+      recordSendersFromBatch,
       revokeAllActiveObjectUrls,
       startAttachmentScan,
       workspaceMode,
@@ -494,19 +567,25 @@ export default function App() {
       const client = workerRef.current;
       if (!client) return;
 
-      const isEmptyFolderFilter =
-        nextFilter.scope === 'folder' &&
-        !nextFilter.query.trim() &&
-        !nextFilter.dateFrom &&
-        !nextFilter.dateTo &&
-        !nextFilter.hasAttachmentsOnly &&
-        !nextFilter.starredOnly;
-
-      if (isEmptyFolderFilter) {
+      if (!hasActiveSearchCriteria(nextFilter)) {
+        userPinnedSortRef.current = false;
+        if (sortOrderRef.current === 'relevance') {
+          sortOrderRef.current = 'desc';
+          setSortOrder('desc');
+        }
         if (nextFilter.folderId) {
           streamFolder(nextFilter.folderId);
         }
         return;
+      }
+
+      const parsed = parseSearchQuery(nextFilter.query);
+      if (parsed.hasTextTerms && !userPinnedSortRef.current && sortOrderRef.current !== 'relevance') {
+        sortOrderRef.current = 'relevance';
+        setSortOrder('relevance');
+      } else if (!parsed.hasTextTerms && sortOrderRef.current === 'relevance') {
+        sortOrderRef.current = 'desc';
+        setSortOrder('desc');
       }
 
       cancelActiveStream();
@@ -521,7 +600,6 @@ export default function App() {
         totalMessages: 0,
       });
 
-      const parsed = parseSearchQuery(nextFilter.query);
       const needsStars = Boolean(nextFilter.starredOnly) || parsed.isStarred !== undefined;
       const workerFilter: SearchFilter = needsStars
         ? { ...nextFilter, starredIds: Array.from(starredIdsRef.current) }
@@ -534,6 +612,7 @@ export default function App() {
         if (activeStreamRef.current?.requestId !== handle.requestId) return;
 
         if (update.batch.length > 0) {
+          recordSendersFromBatch(update.batch);
           accumulated.push(...update.batch);
           batchesSinceSort += 1;
 
@@ -551,6 +630,9 @@ export default function App() {
             accumulated = sortMessages(accumulated, sortOrderRef.current);
             batchesSinceSort = 0;
             setMessages(accumulated);
+          }
+          if (accumulated.length > 0 && nextFilter.query.trim()) {
+            rememberRecentQuery(nextFilter.query);
           }
           setIsFolderLoading(false);
           setScanProgress(null);
@@ -576,7 +658,7 @@ export default function App() {
         }
       });
     },
-    [cancelActiveStream, streamFolder],
+    [cancelActiveStream, recordSendersFromBatch, rememberRecentQuery, streamFolder],
   );
 
   const handleFilterChange = useCallback(
@@ -593,7 +675,13 @@ export default function App() {
       if (searchDebounceRef.current) {
         clearTimeout(searchDebounceRef.current);
       }
-      const delay = next.searchBodies ? 350 : 180;
+
+      // Changing scope while not actively searching only updates the default ready scope
+      if (!hasActiveSearchCriteria(next) && !hasActiveSearchCriteria(filter)) {
+        return;
+      }
+
+      const delay = next.searchBodies ? 320 : 160;
       searchDebounceRef.current = setTimeout(() => {
         runSearchStream(next);
       }, delay);
@@ -601,15 +689,57 @@ export default function App() {
     [filter, runSearchStream, selectedFolderId],
   );
 
-  const handleToggleSortOrder = useCallback(() => {
-    const nextOrder: MessageSortOrder = sortOrderRef.current === 'desc' ? 'asc' : 'desc';
+  const handleCommitQuery = useCallback(
+    (rawQuery: string) => {
+      const next: SearchFilter = {
+        ...filter,
+        query: rawQuery,
+        folderId: selectedFolderId || filter.folderId,
+      };
+      setFilter(next);
+      if (rawQuery.trim()) rememberRecentQuery(rawQuery);
+      if (searchDebounceRef.current) {
+        clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
+      }
+      runSearchStream(next);
+    },
+    [filter, rememberRecentQuery, runSearchStream, selectedFolderId],
+  );
+
+  const handleResetSearch = useCallback(() => {
+    const next: SearchFilter = {
+      ...DEFAULT_FILTER,
+      folderId: selectedFolderId || filter.folderId,
+    };
+    setFilter(next);
+    userPinnedSortRef.current = false;
+    if (sortOrderRef.current === 'relevance') {
+      sortOrderRef.current = 'desc';
+      setSortOrder('desc');
+    }
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    if (next.folderId) {
+      streamFolder(next.folderId);
+    }
+  }, [filter.folderId, selectedFolderId, streamFolder]);
+
+  const handleSortOrderChange = useCallback((nextOrder: MessageSortOrder) => {
+    userPinnedSortRef.current = true;
     sortOrderRef.current = nextOrder;
     setSortOrder(nextOrder);
     setMessages((prev) => {
       const sorted = sortMessages(prev, nextOrder);
-      setSortAnnouncement(
-        `Sorted by date, ${nextOrder === 'desc' ? 'newest first' : 'oldest first'}, ${sorted.length.toLocaleString()} messages`,
-      );
+      const label =
+        nextOrder === 'relevance'
+          ? 'best relevance'
+          : nextOrder === 'desc'
+            ? 'newest first'
+            : 'oldest first';
+      setSortAnnouncement(`Sorted by ${label}, ${sorted.length.toLocaleString()} messages`);
       return sorted;
     });
   }, []);
@@ -886,6 +1016,8 @@ export default function App() {
     revokeAllActiveObjectUrls();
 
     await workerRef.current?.resetSession();
+    senderMapRef.current.clear();
+    userPinnedSortRef.current = false;
     setArchives([]);
     setFolders([]);
     setSelectedFolderId(null);
@@ -893,8 +1025,11 @@ export default function App() {
     setSelectedMessageId(null);
     setActiveDetail(null);
     setFilter(DEFAULT_FILTER);
+    setSortOrder('desc');
     setStarredIds(new Set());
     setCheckedIds(new Set());
+    setSenderSuggestions([]);
+    setRecentQueries([]);
     lastCheckedIdRef.current = null;
     setThreadMode(false);
     setWorkspaceMode('messages');
@@ -1045,9 +1180,14 @@ export default function App() {
       {
         id: 'act-sort',
         group: 'Actions',
-        label: sortOrder === 'desc' ? 'Sort oldest first' : 'Sort newest first',
-        keywords: 'sort chronological date order',
-        onSelect: handleToggleSortOrder,
+        label:
+          sortOrder === 'desc'
+            ? 'Sort oldest first'
+            : sortOrder === 'asc'
+              ? 'Sort newest first'
+              : 'Sort newest first (exit relevance)',
+        keywords: 'sort chronological date order relevance',
+        onSelect: () => handleSortOrderChange(sortOrder === 'desc' ? 'asc' : 'desc'),
       },
       {
         id: 'act-security-tab',
@@ -1122,7 +1262,7 @@ export default function App() {
         keywords: 'attachment file',
         onSelect: () => {
           setWorkspaceMode('messages');
-          handleFilterChange({ hasAttachmentsOnly: true });
+          handleFilterChange({ hasAttachmentsOnly: true, scope: 'archive' });
         },
       },
       {
@@ -1134,6 +1274,17 @@ export default function App() {
         onSelect: () => {
           setWorkspaceMode('messages');
           handleFilterChange({ query: 'ext:pdf', scope: 'archive' });
+        },
+      },
+      {
+        id: 'flt-large',
+        group: 'Quick Filters',
+        label: 'Filter: Large emails (> 5 MB)',
+        hint: 'larger:5mb',
+        keywords: 'large big size mb',
+        onSelect: () => {
+          setWorkspaceMode('messages');
+          handleFilterChange({ query: 'larger:5mb', scope: 'archive' });
         },
       },
       {
@@ -1155,7 +1306,7 @@ export default function App() {
         keywords: 'unread new',
         onSelect: () => {
           setWorkspaceMode('messages');
-          handleFilterChange({ query: 'is:unread' });
+          handleFilterChange({ query: 'is:unread', scope: 'archive' });
         },
       },
       {
@@ -1198,15 +1349,7 @@ export default function App() {
         keywords: 'reset clear filter',
         onSelect: () => {
           setWorkspaceMode('messages');
-          handleFilterChange({
-            query: '',
-            dateFrom: '',
-            dateTo: '',
-            hasAttachmentsOnly: false,
-            starredOnly: false,
-            searchBodies: false,
-            scope: 'folder',
-          });
+          handleResetSearch();
         },
       },
       // Jump to folders
@@ -1235,7 +1378,8 @@ export default function App() {
     handleExportEml,
     handleExportFolderZip,
     handleFilterChange,
-    handleToggleSortOrder,
+    handleResetSearch,
+    handleSortOrderChange,
     handleWorkspaceModeChange,
     selectedFolderName,
     selectedMessageId,
@@ -1282,7 +1426,12 @@ export default function App() {
           threads={threads}
           threadMode={threadMode}
           activeThreadMessages={activeThreadMessages}
+          isSearchActive={isSearchActive}
+          hasTextTerms={parsedQuery.hasTextTerms}
+          requiresBodySearch={parsedQuery.requiresBodySearch}
           highlightTerms={parsedQuery.highlightTerms}
+          senderSuggestions={senderSuggestions}
+          recentQueries={recentQueries}
           selectedMessageId={selectedMessageId}
           activeDetail={activeDetail}
           starredIds={starredIds}
@@ -1325,7 +1474,9 @@ export default function App() {
           onOpenAttachmentSourceMessage={handleOpenAttachmentSourceMessage}
           onDownloadSelectedAttachmentsZip={handleDownloadSelectedAttachmentsZip}
           onFilterChange={handleFilterChange}
-          onToggleSortOrder={handleToggleSortOrder}
+          onCommitQuery={handleCommitQuery}
+          onResetSearch={handleResetSearch}
+          onSortOrderChange={handleSortOrderChange}
           onCancelScan={cancelActiveStream}
           onExportEml={handleExportEml}
           onExportFolderZip={handleExportFolderZip}

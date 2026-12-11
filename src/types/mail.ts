@@ -51,6 +51,8 @@ export interface MessageSummary {
   messageIdHeader?: string;
   inReplyTo?: string;
   references?: string[];
+  searchScore?: number;
+  matchSource?: 'subject' | 'sender' | 'recipient' | 'body' | 'attachment';
 }
 
 export interface AttachmentItem {
@@ -137,7 +139,7 @@ export interface MessageDetail extends MessageSummary {
 
 export type SearchScope = 'folder' | 'archive';
 
-export type MessageSortOrder = 'desc' | 'asc';
+export type MessageSortOrder = 'desc' | 'asc' | 'relevance';
 
 export interface SearchFilter {
   folderId: string;
@@ -149,6 +151,8 @@ export interface SearchFilter {
   hasAttachmentsOnly: boolean;
   starredOnly?: boolean;
   starredIds?: string[];
+  minSizeBytes?: number;
+  itemKind?: ItemKind | '';
 }
 
 export interface LoadedArchiveInfo {

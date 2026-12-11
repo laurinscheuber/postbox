@@ -7,7 +7,7 @@ import type { MessageSortOrder, MessageSummary } from '../types/mail';
 export function compareMessagesByDate(
   a: MessageSummary,
   b: MessageSummary,
-  order: MessageSortOrder = 'desc',
+  order: 'desc' | 'asc' = 'desc',
 ): number {
   const aValid = a.timestamp > 0;
   const bValid = b.timestamp > 0;
@@ -22,11 +22,23 @@ export function compareMessagesByDate(
 }
 
 /**
- * Returns a non-mutated, chronologically sorted copy of `messages`.
+ * Compares two messages by search relevance score (highest first), falling back to newest date.
+ */
+export function compareMessagesByRelevance(a: MessageSummary, b: MessageSummary): number {
+  const scoreDiff = (b.searchScore ?? 0) - (a.searchScore ?? 0);
+  if (scoreDiff !== 0) return scoreDiff;
+  return compareMessagesByDate(a, b, 'desc');
+}
+
+/**
+ * Returns a non-mutated sorted copy of `messages` by date (`desc`/`asc`) or `relevance`.
  */
 export function sortMessages(
   messages: readonly MessageSummary[],
   order: MessageSortOrder = 'desc',
 ): MessageSummary[] {
+  if (order === 'relevance') {
+    return messages.toSorted(compareMessagesByRelevance);
+  }
   return messages.toSorted((a, b) => compareMessagesByDate(a, b, order));
 }

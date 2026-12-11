@@ -3,6 +3,7 @@ import { AttachmentBrowser } from './AttachmentBrowser';
 import { FolderTree } from './FolderTree';
 import { MessageList, type ListScanProgress } from './MessageList';
 import { ReadingPane, type ReadingViewTab } from './ReadingPane';
+import { SearchBar, type SenderSuggestion } from './SearchBar';
 import type {
   AttachmentItem,
   FolderNode,
@@ -25,7 +26,12 @@ interface MailWorkspaceProps {
   threads: ConversationThread[];
   threadMode: boolean;
   activeThreadMessages?: MessageSummary[];
+  isSearchActive: boolean;
+  hasTextTerms: boolean;
+  requiresBodySearch: boolean;
   highlightTerms: string[];
+  senderSuggestions: SenderSuggestion[];
+  recentQueries: string[];
   selectedMessageId: string | null;
   activeDetail: MessageDetail | null;
   starredIds: ReadonlySet<string>;
@@ -73,7 +79,9 @@ interface MailWorkspaceProps {
   onOpenAttachmentSourceMessage: (item: IndexedAttachmentItem) => void;
   onDownloadSelectedAttachmentsZip: (items: IndexedAttachmentItem[]) => Promise<void>;
   onFilterChange: (next: Partial<SearchFilter>) => void;
-  onToggleSortOrder: () => void;
+  onCommitQuery: (query: string) => void;
+  onResetSearch: () => void;
+  onSortOrderChange: (next: MessageSortOrder) => void;
   onCancelScan: () => void;
   onExportEml: (messageId: string) => void;
   onExportFolderZip: () => void;
@@ -92,7 +100,12 @@ export function MailWorkspace({
   threads,
   threadMode,
   activeThreadMessages,
+  isSearchActive,
+  hasTextTerms,
+  requiresBodySearch,
   highlightTerms,
+  senderSuggestions,
+  recentQueries,
   selectedMessageId,
   activeDetail,
   starredIds,
@@ -135,7 +148,9 @@ export function MailWorkspace({
   onOpenAttachmentSourceMessage,
   onDownloadSelectedAttachmentsZip,
   onFilterChange,
-  onToggleSortOrder,
+  onCommitQuery,
+  onResetSearch,
+  onSortOrderChange,
   onCancelScan,
   onExportEml,
   onExportFolderZip,
@@ -160,6 +175,16 @@ export function MailWorkspace({
   const handleOpenSourceFromAtt = (item: IndexedAttachmentItem) => {
     onOpenAttachmentSourceMessage(item);
     setMobilePane('reading');
+  };
+
+  const handleWorkspaceSearchChange = (next: Partial<SearchFilter>) => {
+    if (workspaceMode !== 'messages') {
+      onWorkspaceModeChange('messages');
+    }
+    if (mobilePane === 'folders') {
+      setMobilePane('messages');
+    }
+    onFilterChange(next);
   };
 
   return (
@@ -194,6 +219,25 @@ export function MailWorkspace({
             </div>
           )}
         </div>
+      )}
+
+      {/* Dedicated Full-Width Search Bar */}
+      {workspaceMode === 'messages' && (
+        <SearchBar
+          filter={filter}
+          isSearchActive={isSearchActive}
+          isSearching={isFolderLoading && isSearchActive}
+          requiresBodySearch={requiresBodySearch}
+          folderName={selectedFolderName}
+          folders={folders}
+          senderSuggestions={senderSuggestions}
+          recentQueries={recentQueries}
+          starredCount={starredIds.size}
+          searchFocusSeq={searchFocusSeq}
+          onFilterChange={handleWorkspaceSearchChange}
+          onCommitQuery={onCommitQuery}
+          onResetSearch={onResetSearch}
+        />
       )}
 
       {/*
@@ -234,6 +278,8 @@ export function MailWorkspace({
               messages={messages}
               threads={threads}
               threadMode={threadMode}
+              isSearchActive={isSearchActive}
+              hasTextTerms={hasTextTerms}
               highlightTerms={highlightTerms}
               selectedMessageId={selectedMessageId}
               starredIds={starredIds}
@@ -245,7 +291,6 @@ export function MailWorkspace({
               scanProgress={scanProgress}
               isExportingZip={isExportingZip}
               isExportingBatch={isExportingBatch}
-              searchFocusSeq={searchFocusSeq}
               onSelectMessage={handleMessagePick}
               onToggleStar={onToggleStar}
               onToggleCheck={onToggleCheck}
@@ -253,8 +298,9 @@ export function MailWorkspace({
               onClearChecked={onClearChecked}
               onToggleThreadMode={onToggleThreadMode}
               onOpenAttachmentsBrowser={() => onWorkspaceModeChange('attachments')}
-              onFilterChange={onFilterChange}
-              onToggleSortOrder={onToggleSortOrder}
+              onFilterChange={handleWorkspaceSearchChange}
+              onResetSearch={onResetSearch}
+              onSortOrderChange={onSortOrderChange}
               onCancelScan={onCancelScan}
               onExportFolderZip={onExportFolderZip}
               onExportSelectedZip={onExportSelectedZip}

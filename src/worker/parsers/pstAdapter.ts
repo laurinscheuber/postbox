@@ -56,8 +56,9 @@ export interface PstArchiveSession {
   headerCache: Map<string, MessageSummary[]>;
 }
 
-const MAX_CACHED_FOLDERS = 2;
+const MAX_CACHED_FOLDERS = 16;
 const MAX_CACHED_FOLDER_ROWS = 25000;
+const MAX_TOTAL_CACHED_HEADERS = 60000;
 const HEADER_BATCH_SIZE = 500;
 
 const FOLDER_KEYS = new Set<number>([0x3001, 0x3602, 0x3603, 0x360a, 0x3613]);
@@ -448,19 +449,38 @@ export async function openPstArchive(
   };
 }
 
+function countCachedHeaders(session: PstArchiveSession): number {
+  let total = 0;
+  for (const list of session.headerCache.values()) {
+    total += list.length;
+  }
+  return total;
+}
+
 function storeCachedFolderHeaders(
   session: PstArchiveSession,
   folderId: string,
   headers: MessageSummary[],
 ): void {
   if (headers.length > MAX_CACHED_FOLDER_ROWS) return;
-  if (session.headerCache.size >= MAX_CACHED_FOLDERS) {
-    const oldest = session.headerCache.keys().next().value;
-    if (oldest !== undefined) {
-      session.headerCache.delete(oldest);
-    }
+  session.headerCache.delete(folderId);
+
+  let currentTotal = countCachedHeaders(session);
+  while (
+    session.headerCache.size > 0 &&
+    (session.headerCache.size >= MAX_CACHED_FOLDERS ||
+      currentTotal + headers.length > MAX_TOTAL_CACHED_HEADERS)
+  ) {
+    const oldestKey = session.headerCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = session.headerCache.get(oldestKey);
+    session.headerCache.delete(oldestKey);
+    currentTotal -= evicted?.length ?? 0;
   }
-  session.headerCache.set(folderId, headers);
+
+  if (currentTotal + headers.length <= MAX_TOTAL_CACHED_HEADERS) {
+    session.headerCache.set(folderId, headers);
+  }
 }
 
 /**
@@ -487,16 +507,17 @@ export async function streamPstFolderHeaders(
   const batchSize = options.batchSize ?? HEADER_BATCH_SIZE;
   const folderPath = meta.node.path || meta.node.name;
 
-  if (options.useCache !== false) {
-    const cached = session.headerCache.get(folderId);
-    if (cached) {
-      for (let i = 0; i < cached.length; i += batchSize) {
-        if (options.isCancelled?.()) return { total: cached.length, cancelled: true };
-        const slice = cached.slice(i, i + batchSize);
-        await options.onBatch(slice, Math.min(i + slice.length, cached.length), cached.length);
-      }
-      return { total: cached.length, cancelled: false };
+  // Always serve cached folder headers when available (refreshes LRU recency)
+  const cached = session.headerCache.get(folderId);
+  if (cached) {
+    session.headerCache.delete(folderId);
+    session.headerCache.set(folderId, cached);
+    for (let i = 0; i < cached.length; i += batchSize) {
+      if (options.isCancelled?.()) return { total: cached.length, cancelled: true };
+      const slice = cached.slice(i, i + batchSize);
+      await options.onBatch(slice, Math.min(i + slice.length, cached.length), cached.length);
     }
+    return { total: cached.length, cancelled: false };
   }
 
   const contentsNid = makeSiblingNid(meta.folderNid, NID_TYPE_CONTENTS_TABLE);

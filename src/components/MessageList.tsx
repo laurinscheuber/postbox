@@ -10,17 +10,17 @@ import {
   FileSpreadsheet,
   Folder,
   FolderArchive,
+  Globe,
   Loader2,
   MessagesSquare,
   Paperclip,
   Printer,
-  Search,
-  SlidersHorizontal,
+  Sparkles,
   Star,
   User,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type { MessageSortOrder, MessageSummary, SearchFilter } from '../types/mail';
 import { formatShortDate } from '../utils/formatters';
 import { splitHighlightSegments } from '../utils/highlightText';
@@ -39,6 +39,8 @@ interface MessageListProps {
   messages: MessageSummary[];
   threads: ConversationThread[];
   threadMode: boolean;
+  isSearchActive: boolean;
+  hasTextTerms: boolean;
   highlightTerms: string[];
   selectedMessageId: string | null;
   starredIds: ReadonlySet<string>;
@@ -50,7 +52,6 @@ interface MessageListProps {
   scanProgress: ListScanProgress | null;
   isExportingZip: boolean;
   isExportingBatch: boolean;
-  searchFocusSeq?: number;
   onSelectMessage: (messageId: string) => void;
   onToggleStar: (messageId: string) => void;
   onToggleCheck: (messageId: string, shiftKey: boolean) => void;
@@ -59,7 +60,8 @@ interface MessageListProps {
   onToggleThreadMode: () => void;
   onOpenAttachmentsBrowser: () => void;
   onFilterChange: (next: Partial<SearchFilter>) => void;
-  onToggleSortOrder: () => void;
+  onResetSearch: () => void;
+  onSortOrderChange: (next: MessageSortOrder) => void;
   onCancelScan: () => void;
   onExportFolderZip: () => void;
   onExportSelectedZip: () => void;
@@ -68,19 +70,6 @@ interface MessageListProps {
   onBackToFolders?: () => void;
   className?: string;
 }
-
-const QUICK_OPERATOR_CHIPS = [
-  { label: 'from:', value: 'from:' },
-  { label: 'to:', value: 'to:' },
-  { label: 'subject:', value: 'subject:' },
-  { label: 'ext:pdf', value: 'ext:pdf ' },
-  { label: 'has:attachment', value: 'has:attachment ' },
-  { label: 'is:unread', value: 'is:unread ' },
-  { label: 'is:starred', value: 'is:starred ' },
-  { label: 'type:calendar', value: 'type:calendar ' },
-  { label: 'type:contact', value: 'type:contact ' },
-  { label: 'type:task', value: 'type:task ' },
-];
 
 function HighlightedText({ text, terms }: { text: string; terms: readonly string[] }) {
   if (!terms.length || !text) return <>{text}</>;
@@ -112,6 +101,8 @@ export function MessageList({
   messages,
   threads,
   threadMode,
+  isSearchActive,
+  hasTextTerms,
   highlightTerms,
   selectedMessageId,
   starredIds,
@@ -123,7 +114,6 @@ export function MessageList({
   scanProgress,
   isExportingZip,
   isExportingBatch,
-  searchFocusSeq = 0,
   onSelectMessage,
   onToggleStar,
   onToggleCheck,
@@ -132,7 +122,8 @@ export function MessageList({
   onToggleThreadMode,
   onOpenAttachmentsBrowser,
   onFilterChange,
-  onToggleSortOrder,
+  onResetSearch,
+  onSortOrderChange,
   onCancelScan,
   onExportFolderZip,
   onExportSelectedZip,
@@ -142,11 +133,9 @@ export function MessageList({
   className = '',
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const [showFilters, setShowFilters] = useState(false);
 
-  const isGlobalScope = filter.scope === 'archive';
-  const rowHeight = isGlobalScope ? 104 : 84;
+  const showSearchBadges = isSearchActive && (filter.scope === 'archive' || hasTextTerms);
+  const rowHeight = showSearchBadges ? 104 : 84;
 
   const displayRows = useMemo<DisplayRow[]>(() => {
     if (threadMode) {
@@ -174,13 +163,6 @@ export function MessageList({
   }, [rowHeight, virtualizer]);
 
   useEffect(() => {
-    if (searchFocusSeq > 0) {
-      searchInputRef.current?.focus();
-      searchInputRef.current?.select();
-    }
-  }, [searchFocusSeq]);
-
-  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (document.querySelector('dialog[open]')) return;
       const target = e.target as HTMLElement | null;
@@ -190,31 +172,15 @@ export function MessageList({
         target?.tagName === 'SELECT' ||
         target?.isContentEditable;
 
+      if (isTextInput || e.metaKey || e.ctrlKey || e.altKey) return;
+
       if (e.key === 'Escape') {
-        if (
-          filter.query ||
-          filter.dateFrom ||
-          filter.dateTo ||
-          filter.hasAttachmentsOnly ||
-          filter.starredOnly ||
-          filter.searchBodies ||
-          filter.scope === 'archive'
-        ) {
-          onFilterChange({
-            query: '',
-            dateFrom: '',
-            dateTo: '',
-            hasAttachmentsOnly: false,
-            starredOnly: false,
-            searchBodies: false,
-            scope: 'folder',
-          });
-          searchInputRef.current?.blur();
+        if (isSearchActive) {
+          onResetSearch();
         }
         return;
       }
 
-      if (isTextInput || e.metaKey || e.ctrlKey || e.altKey) return;
       if (displayRows.length === 0) return;
 
       if (e.key === 'ArrowDown' || e.key === 'j' || e.key === 'ArrowUp' || e.key === 'k') {
@@ -240,24 +206,7 @@ export function MessageList({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [displayRows, selectedMessageId, filter, onSelectMessage, onFilterChange, virtualizer]);
-
-  const insertOperator = (snippet: string) => {
-    const trimmed = filter.query.trimEnd();
-    const nextQuery = trimmed ? `${trimmed} ${snippet}` : snippet;
-    onFilterChange({ query: nextQuery });
-    requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
-    });
-  };
-
-  const hasActiveFilter =
-    Boolean(filter.query) ||
-    Boolean(filter.dateFrom) ||
-    Boolean(filter.dateTo) ||
-    filter.hasAttachmentsOnly ||
-    Boolean(filter.starredOnly) ||
-    filter.scope === 'archive';
+  }, [displayRows, selectedMessageId, isSearchActive, onSelectMessage, onResetSearch, virtualizer]);
 
   const progressPercent =
     scanProgress && scanProgress.totalMessages > 0
@@ -271,6 +220,21 @@ export function MessageList({
   const allChecked =
     allDisplayedIds.length > 0 && allDisplayedIds.every((id) => checkedIds.has(id));
 
+  const cycleSort = () => {
+    const canRelevance = isSearchActive && hasTextTerms;
+    let next: MessageSortOrder;
+    if (canRelevance) {
+      next = sortOrder === 'relevance' ? 'desc' : sortOrder === 'desc' ? 'asc' : 'relevance';
+    } else {
+      next = sortOrder === 'desc' ? 'asc' : 'desc';
+    }
+    onSortOrderChange(next);
+    scrollRef.current?.scrollTo({ top: 0 });
+  };
+
+  const titleLabel =
+    isSearchActive && filter.scope === 'archive' ? 'All Folders' : folderName;
+
   return (
     <section
       className={`no-print workspace-pane flex h-full w-full shrink-0 flex-col border-r md:w-84 lg:w-96 ${className}`}
@@ -280,7 +244,7 @@ export function MessageList({
       }}
       aria-label="Message list"
     >
-      <div className="space-y-2 border-b p-3" style={{ borderColor: 'var(--pb-border)' }}>
+      <div className="space-y-2 border-b px-3 py-2.5" style={{ borderColor: 'var(--pb-border)' }}>
         <p role="status" className="visually-hidden">
           {sortAnnouncement}
         </p>
@@ -300,14 +264,12 @@ export function MessageList({
               </button>
             )}
             <div className="min-w-0">
-              <h2 className="truncate text-sm font-semibold tracking-tight">
-                {isGlobalScope ? 'All Folders' : folderName}
-              </h2>
+              <h2 className="truncate text-sm font-semibold tracking-tight">{titleLabel}</h2>
               <p className="text-[11px] tabular-nums" style={{ color: 'var(--pb-text-muted)' }}>
                 {threadMode
                   ? `${displayRows.length.toLocaleString()} ${displayRows.length === 1 ? 'thread' : 'threads'} (${messages.length.toLocaleString()} msgs)`
-                  : `${messages.length.toLocaleString()} ${messages.length === 1 ? 'message' : 'messages'}`}
-                {hasActiveFilter ? ' · filtered' : ''}
+                  : `${messages.length.toLocaleString()} ${messages.length === 1 ? 'result' : isSearchActive ? 'results' : 'messages'}`}
+                {isSearchActive ? ' · search' : ''}
               </p>
             </div>
           </div>
@@ -345,20 +307,25 @@ export function MessageList({
 
             <button
               type="button"
-              onClick={() => {
-                onToggleSortOrder();
-                scrollRef.current?.scrollTo({ top: 0 });
-              }}
-              aria-pressed={sortOrder === 'asc'}
+              onClick={cycleSort}
               className="pb-control pb-hover inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors"
               style={{
-                borderColor: sortOrder === 'asc' ? 'var(--pb-accent)' : 'var(--pb-border)',
-                backgroundColor: sortOrder === 'asc' ? 'var(--pb-bg-selected)' : 'transparent',
-                color: sortOrder === 'asc' ? 'var(--pb-accent-ink)' : 'var(--pb-text-secondary)',
+                borderColor: sortOrder !== 'desc' ? 'var(--pb-accent)' : 'var(--pb-border)',
+                backgroundColor: sortOrder !== 'desc' ? 'var(--pb-bg-selected)' : 'transparent',
+                color: sortOrder !== 'desc' ? 'var(--pb-accent-ink)' : 'var(--pb-text-secondary)',
               }}
-              title="Toggle chronological sort order (undated items always appear at the bottom)"
+              title={
+                isSearchActive && hasTextTerms
+                  ? 'Cycle sort order: Relevance → Newest → Oldest'
+                  : 'Toggle chronological sort order (Newest / Oldest)'
+              }
             >
-              {sortOrder === 'desc' ? (
+              {sortOrder === 'relevance' ? (
+                <>
+                  <Sparkles className="h-3 w-3" aria-hidden="true" />
+                  <span className="hidden sm:inline">Relevance</span>
+                </>
+              ) : sortOrder === 'desc' ? (
                 <>
                   <ArrowDownWideNarrow className="h-3 w-3" aria-hidden="true" />
                   <span className="hidden sm:inline">Newest</span>
@@ -391,235 +358,6 @@ export function MessageList({
             </button>
           </div>
         </div>
-
-        {/* Search input & filter toggles */}
-        <div className="flex items-center gap-1.5">
-          <div
-            className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md border px-2.5 py-1.5"
-            style={{
-              borderColor: 'var(--pb-border)',
-              backgroundColor: 'var(--pb-bg-muted)',
-            }}
-          >
-            <Search
-              className="h-3.5 w-3.5 shrink-0"
-              style={{ color: 'var(--pb-text-muted)' }}
-              aria-hidden="true"
-            />
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={filter.query}
-              onChange={(e) => onFilterChange({ query: e.target.value })}
-              placeholder={
-                filter.searchBodies
-                  ? 'Search bodies & operators (from:, ext:pdf)…'
-                  : 'Search or try from:, ext:pdf, is:starred…'
-              }
-              aria-label="Search messages"
-              className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-zinc-500"
-            />
-            {filter.query && (
-              <button
-                type="button"
-                onClick={() => onFilterChange({ query: '' })}
-                aria-label="Clear search query"
-                className="rounded p-0.5 hover:opacity-75"
-              >
-                <X className="h-3 w-3" aria-hidden="true" />
-              </button>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => onFilterChange({ starredOnly: !filter.starredOnly })}
-            aria-pressed={Boolean(filter.starredOnly)}
-            aria-label="Filter starred messages"
-            title={`Starred (${starredIds.size})`}
-            className="pb-control pb-hover inline-flex items-center justify-center rounded-md border px-2 transition-colors"
-            style={{
-              borderColor: filter.starredOnly ? 'var(--pb-accent)' : 'var(--pb-border)',
-              backgroundColor: filter.starredOnly ? 'var(--pb-bg-selected)' : 'transparent',
-              color: filter.starredOnly ? '#d97706' : 'var(--pb-text-secondary)',
-            }}
-          >
-            <Star
-              className="h-3.5 w-3.5"
-              fill={filter.starredOnly ? 'currentColor' : 'none'}
-              aria-hidden="true"
-            />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onFilterChange({ hasAttachmentsOnly: !filter.hasAttachmentsOnly })}
-            aria-pressed={filter.hasAttachmentsOnly}
-            aria-label="Filter messages with attachments"
-            title="Has attachments"
-            className="pb-control pb-hover inline-flex items-center justify-center rounded-md border px-2 transition-colors"
-            style={{
-              borderColor: filter.hasAttachmentsOnly ? 'var(--pb-accent)' : 'var(--pb-border)',
-              backgroundColor: filter.hasAttachmentsOnly ? 'var(--pb-bg-selected)' : 'transparent',
-              color: filter.hasAttachmentsOnly ? 'var(--pb-accent-ink)' : 'var(--pb-text-secondary)',
-            }}
-          >
-            <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowFilters((v) => !v)}
-            aria-expanded={showFilters}
-            aria-label="Toggle date range and search operators"
-            title="Date range & search operators"
-            className="pb-control pb-hover inline-flex items-center justify-center rounded-md border px-2 transition-colors"
-            style={{
-              borderColor:
-                showFilters || filter.dateFrom || filter.dateTo
-                  ? 'var(--pb-accent)'
-                  : 'var(--pb-border)',
-              backgroundColor:
-                showFilters || filter.dateFrom || filter.dateTo
-                  ? 'var(--pb-bg-selected)'
-                  : 'transparent',
-              color:
-                showFilters || filter.dateFrom || filter.dateTo
-                  ? 'var(--pb-accent-ink)'
-                  : 'var(--pb-text-secondary)',
-            }}
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-        </div>
-
-        {/* Scope & body search row */}
-        <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
-          <div
-            className="inline-flex rounded-md border p-0.5"
-            style={{
-              borderColor: 'var(--pb-border)',
-              backgroundColor: 'var(--pb-bg-muted)',
-            }}
-            role="group"
-            aria-label="Search scope"
-          >
-            <button
-              type="button"
-              onClick={() => onFilterChange({ scope: 'folder' })}
-              aria-pressed={filter.scope === 'folder'}
-              className="rounded px-2 py-0.5 font-medium transition-colors"
-              style={{
-                backgroundColor:
-                  filter.scope === 'folder' ? 'var(--pb-bg-surface)' : 'transparent',
-                color:
-                  filter.scope === 'folder'
-                    ? 'var(--pb-text-primary)'
-                    : 'var(--pb-text-muted)',
-              }}
-            >
-              Folder
-            </button>
-            <button
-              type="button"
-              onClick={() => onFilterChange({ scope: 'archive' })}
-              aria-pressed={filter.scope === 'archive'}
-              className="rounded px-2 py-0.5 font-medium transition-colors"
-              style={{
-                backgroundColor:
-                  filter.scope === 'archive' ? 'var(--pb-bg-surface)' : 'transparent',
-                color:
-                  filter.scope === 'archive'
-                    ? 'var(--pb-text-primary)'
-                    : 'var(--pb-text-muted)',
-              }}
-            >
-              All folders
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => onFilterChange({ searchBodies: !filter.searchBodies })}
-            aria-pressed={filter.searchBodies}
-            className="pb-hover inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium transition-colors"
-            style={{
-              borderColor: filter.searchBodies ? 'var(--pb-accent)' : 'var(--pb-border)',
-              backgroundColor: filter.searchBodies ? 'var(--pb-bg-selected)' : 'transparent',
-              color: filter.searchBodies ? 'var(--pb-accent-ink)' : 'var(--pb-text-secondary)',
-            }}
-            title="Stream message bodies inside the Web Worker without retaining them in RAM"
-          >
-            <FileSearch className="h-3 w-3" aria-hidden="true" />
-            <span>Search bodies</span>
-          </button>
-        </div>
-
-        {showFilters && (
-          <div
-            className="space-y-2 rounded-md border p-2 text-[11px]"
-            style={{
-              borderColor: 'var(--pb-border)',
-              backgroundColor: 'var(--pb-bg-muted)',
-            }}
-          >
-            <div className="grid grid-cols-2 gap-2">
-              <label className="flex flex-col gap-1">
-                <span className="flex items-center gap-1" style={{ color: 'var(--pb-text-muted)' }}>
-                  <Calendar className="h-3 w-3" aria-hidden="true" /> From
-                </span>
-                <input
-                  type="date"
-                  value={filter.dateFrom}
-                  onChange={(e) => onFilterChange({ dateFrom: e.target.value })}
-                  className="rounded border px-1.5 py-1 text-xs outline-none"
-                  style={{
-                    borderColor: 'var(--pb-border)',
-                    backgroundColor: 'var(--pb-bg-surface)',
-                  }}
-                />
-              </label>
-              <label className="flex flex-col gap-1">
-                <span className="flex items-center gap-1" style={{ color: 'var(--pb-text-muted)' }}>
-                  <Calendar className="h-3 w-3" aria-hidden="true" /> To
-                </span>
-                <input
-                  type="date"
-                  value={filter.dateTo}
-                  onChange={(e) => onFilterChange({ dateTo: e.target.value })}
-                  className="rounded border px-1.5 py-1 text-xs outline-none"
-                  style={{
-                    borderColor: 'var(--pb-border)',
-                    backgroundColor: 'var(--pb-bg-surface)',
-                  }}
-                />
-              </label>
-            </div>
-
-            <div>
-              <div className="mb-1 text-[10px] font-medium" style={{ color: 'var(--pb-text-muted)' }}>
-                Insert operator (supports &quot;quoted phrase&quot; and -negation)
-              </div>
-              <div className="flex flex-wrap gap-1">
-                {QUICK_OPERATOR_CHIPS.map((chip) => (
-                  <button
-                    key={chip.label}
-                    type="button"
-                    onClick={() => insertOperator(chip.value)}
-                    className="font-mono-code pb-hover rounded border px-1.5 py-0.5 text-[10px]"
-                    style={{
-                      borderColor: 'var(--pb-border)',
-                      backgroundColor: 'var(--pb-bg-surface)',
-                      color: 'var(--pb-text-secondary)',
-                    }}
-                  >
-                    {chip.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        )}
 
         {/* Batch selection & Audit/eDiscovery bar */}
         {checkedIds.size > 0 && (
@@ -789,16 +527,61 @@ export function MessageList({
             style={{ color: 'var(--pb-text-muted)' }}
           >
             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            <span>Loading headers…</span>
+            <span>{isSearchActive ? 'Searching archive…' : 'Loading headers…'}</span>
           </div>
         ) : displayRows.length === 0 ? (
           <div
-            className="px-6 py-12 text-center text-xs"
+            className="flex flex-col items-center gap-3 px-6 py-12 text-center text-xs"
             style={{ color: 'var(--pb-text-muted)' }}
           >
-            {hasActiveFilter
-              ? 'No messages match the current filter.'
-              : 'This folder contains no messages.'}
+            <p>
+              {isSearchActive
+                ? 'No messages match the current search.'
+                : 'This folder contains no messages.'}
+            </p>
+            {isSearchActive && (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {filter.scope === 'folder' && (
+                  <button
+                    type="button"
+                    onClick={() => onFilterChange({ scope: 'archive' })}
+                    className="pb-control pb-hover inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium"
+                    style={{
+                      borderColor: 'var(--pb-border-strong)',
+                      color: 'var(--pb-text-primary)',
+                    }}
+                  >
+                    <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Search all folders</span>
+                  </button>
+                )}
+                {!filter.searchBodies && hasTextTerms && (
+                  <button
+                    type="button"
+                    onClick={() => onFilterChange({ searchBodies: true })}
+                    className="pb-control pb-hover inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium"
+                    style={{
+                      borderColor: 'var(--pb-border-strong)',
+                      color: 'var(--pb-text-primary)',
+                    }}
+                  >
+                    <FileSearch className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Search inside email bodies</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onResetSearch}
+                  className="pb-control pb-hover rounded-md border px-2.5 py-1 text-xs font-medium"
+                  style={{
+                    borderColor: 'var(--pb-border)',
+                    color: 'var(--pb-text-secondary)',
+                  }}
+                >
+                  Clear search
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div
@@ -968,19 +751,32 @@ export function MessageList({
                       />
                     </div>
 
-                    {isGlobalScope && (
-                      <div className="mt-0.5 flex items-center">
-                        <span
-                          className="inline-flex max-w-full items-center gap-1 truncate rounded px-1.5 py-0.25 text-[10px] font-medium"
-                          style={{
-                            backgroundColor: 'var(--pb-bg-muted)',
-                            color: 'var(--pb-text-muted)',
-                          }}
-                          title={msg.folderPath}
-                        >
-                          <Folder className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                          <span className="truncate">{msg.folderPath}</span>
-                        </span>
+                    {showSearchBadges && (
+                      <div className="mt-0.5 flex items-center gap-1.5">
+                        {filter.scope === 'archive' && (
+                          <span
+                            className="inline-flex max-w-[70%] items-center gap-1 truncate rounded px-1.5 py-0.25 text-[10px] font-medium"
+                            style={{
+                              backgroundColor: 'var(--pb-bg-muted)',
+                              color: 'var(--pb-text-muted)',
+                            }}
+                            title={msg.folderPath}
+                          >
+                            <Folder className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                            <span className="truncate">{msg.folderPath}</span>
+                          </span>
+                        )}
+                        {(msg.matchSource === 'body' || msg.matchSource === 'attachment') && (
+                          <span
+                            className="shrink-0 rounded border px-1 text-[10px] font-medium"
+                            style={{
+                              borderColor: 'var(--pb-border)',
+                              color: 'var(--pb-text-secondary)',
+                            }}
+                          >
+                            {msg.matchSource === 'body' ? 'Body hit' : 'Attachment hit'}
+                          </span>
+                        )}
                       </div>
                     )}
                   </button>
